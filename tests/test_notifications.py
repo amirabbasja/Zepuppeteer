@@ -9,10 +9,28 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from zepuppeteer.models import Profile
-from zepuppeteer.notifications import notify_attention
+from zepuppeteer.notifications import notify_attention, notify_scheduler_event
 
 
 class TelegramNotificationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scheduler_events_include_task_profile_result_and_exact_error(self):
+        for event in ("task_start", "Task_finish", "task_errors"):
+            with self.subTest(event=event), \
+                    patch("zepuppeteer.notifications.urlopen", return_value=self.successful_response()) as request:
+                self.assertTrue(await notify_scheduler_event(self.profile, "morning_colab", event,
+                                                            success=False, error="Complete MFA."))
+            message = json.loads(request.call_args.args[0].data)["text"]
+            self.assertIn("Profile: acc-5 (AI-acc5)", message)
+            self.assertIn("Task: morning_colab", message)
+            self.assertIn("Success: false", message)
+            self.assertIn("Error: Complete MFA.", message)
+
+    async def test_scheduler_delivery_failure_is_best_effort_without_exposing_credentials(self):
+        with patch("zepuppeteer.notifications.urlopen", side_effect=TimeoutError("test-secret")), \
+                contextlib.redirect_stderr(io.StringIO()) as output:
+            self.assertFalse(await notify_scheduler_event(self.profile, "colab", "task_errors", error="MFA"))
+        self.assertNotIn("test-secret", output.getvalue())
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="zepuppeteer-telegram-")
         self.addCleanup(temporary.cleanup)
@@ -25,6 +43,12 @@ class TelegramNotificationTests(unittest.IsolatedAsyncioTestCase):
         file_patch.start()
         self.addCleanup(env_patch.stop)
         self.addCleanup(file_patch.stop)
+        # The HTTP transport is mocked; avoid depending on executor shutdown in unit tests.
+        async def inline(function, *args):
+            return function(*args)
+        thread_patch = patch("zepuppeteer.notifications.asyncio.to_thread", side_effect=inline)
+        thread_patch.start()
+        self.addCleanup(thread_patch.stop)
 
     def successful_response(self):
         return contextlib.closing(io.StringIO('{"ok":true,"result":{"message_id":1}}'))

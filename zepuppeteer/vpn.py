@@ -135,6 +135,10 @@ class VPNRoute:
     _authorization_task: object = None
     _authorization_error: object = None
 
+    @property
+    def namespace_path(self):
+        return Path("/run/netns") / self.namespace
+
     async def _change(self, command, label, resource=None, present=True, **kwargs):
         async def operation():
             result = await probe._command(command, label=label, **kwargs)

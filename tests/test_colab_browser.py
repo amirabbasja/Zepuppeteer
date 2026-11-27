@@ -8,7 +8,7 @@ import unittest
 
 from zepuppeteer.brave import Profile, find_brave, launch_options
 from zepuppeteer.models import NeedsAttention, TaskContext
-from zepuppeteer.tasks.colab.open_notebook import check_login, run
+from zepuppeteer.tasks.colab.start_runtime import check_login, run
 from zepuppeteer.websites.colab import ColabSite, DEFAULT_NOTEBOOK_URL
 
 
@@ -77,18 +77,17 @@ class ColabBrowserTests(unittest.IsolatedAsyncioTestCase):
                 await page.goto(f"https://accounts.google.com/v3/signin/identifier?hl={locale}")
                 self.assertEqual(await check_login(page, "account@example.test", timeout=0.1), "logged_out")
 
-    async def test_public_signed_out_notebook_saves_real_artifacts(self):
+    async def test_unconfigured_notebook_does_not_fall_back_to_public_notebook(self):
         await self.serve(EDITOR.format(dialog=""))
         directory = self.root / "artifacts"
         directory.mkdir()
         ctx = TaskContext(self.browser, self.profile, {}, {}, directory, "run", "open")
         before = len(self.browser.pages)
         result = await run(ctx)
-        self.assertEqual(result.outputs["title"], "Example notebook - Colab")
-        self.assertEqual(result.outputs["notebook_url"], DEFAULT_NOTEBOOK_URL)
-        self.assertEqual(json.loads(Path(result.outputs["metadata_path"]).read_text())["profile"], "colab-test")
-        self.assertTrue(Path(result.outputs["screenshot_path"]).read_bytes().startswith(b"\x89PNG"))
-        self.assertEqual(len(self.browser.pages), before)
+        self.assertIs(result["success"], False)
+        self.assertIn("notebook_url", result["error"])
+        self.assertEqual(list(directory.iterdir()), [])
+        self.assertEqual(len(self.browser.pages), before + 1)
 
     async def test_delayed_localized_editor_is_awaited(self):
         await self.serve("""<!doctype html><title>Google Colab</title><body>
@@ -99,6 +98,42 @@ class ColabBrowserTests(unittest.IsolatedAsyncioTestCase):
         page = await self.browser.new_page()
         details = await ColabSite(page).open_notebook(DEFAULT_NOTEBOOK_URL)
         self.assertEqual(details["title"], "دفتر - Colab")
+
+    async def leave_prompt_fixture(self):
+        await self.serve(EDITOR.format(dialog=""))
+        page = await self.browser.new_page()
+        await ColabSite(page).open_notebook(DEFAULT_NOTEBOOK_URL)
+        await page.evaluate("""() => {
+            window.onbeforeunload = event => {
+                event.preventDefault();
+                event.returnValue = 'Unfinished work. Are you sure you want to leave?';
+            };
+        }""")
+        # Chromium requires a user gesture before displaying a leave prompt.
+        await page.get_by_role("button", name="File", exact=True).click()
+        dialogs = []
+        page.on("dialog", lambda dialog: dialogs.append(dialog.type))
+        return page, dialogs
+
+    async def test_browser_leave_prompt_is_accepted_during_navigation(self):
+        page, dialogs = await self.leave_prompt_fixture()
+        target = "https://colab.research.google.com/drive/another-notebook"
+        await ColabSite(page, timeout_ms=3000).open_notebook(target)
+        self.assertEqual(page.url, target)
+        self.assertEqual(dialogs, ["beforeunload"])
+
+    async def test_browser_leave_prompt_is_accepted_when_closing_tab(self):
+        page, dialogs = await self.leave_prompt_fixture()
+        async with page.expect_event("close", timeout=3000):
+            await page.close(run_before_unload=True)
+        self.assertTrue(page.is_closed())
+        self.assertEqual(dialogs, ["beforeunload"])
+
+    async def test_other_native_confirmations_keep_default_dismissal(self):
+        await self.serve(EDITOR.format(dialog=""))
+        page = await self.browser.new_page()
+        await ColabSite(page).open_notebook(DEFAULT_NOTEBOOK_URL)
+        self.assertFalse(await page.evaluate("confirm('Change notebook permissions?')"))
 
     async def test_google_sign_in_redirect_requires_manual_attention(self):
         async def respond(route):
@@ -136,4 +171,4 @@ class ColabBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.serve("<title>Google Colab</title><div role='menubar'>File</div><main>Loading...</main>")
         page = await self.browser.new_page()
         with self.assertRaisesRegex(RuntimeError, "did not become ready"):
-            await ColabSite(page, timeout_ms=100).open_notebook(DEFAULT_NOTEBOOK_URL)
+            await ColabSite(page, timeout_ms=1000).open_notebook(DEFAULT_NOTEBOOK_URL)

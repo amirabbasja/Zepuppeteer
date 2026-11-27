@@ -5,9 +5,11 @@ import os
 from pathlib import Path
 
 from ..brave import find_brave, install_brave
-from ..models import Profile, TaskResult
+from ..models import Profile, TaskResult, task_result
 from ..profiles import load_profile
-from ..profile_transfer import atomic_write, ensure_closed, find_profile, read_state, state_bytes
+from ..profile_transfer import (
+    atomic_write, ensure_closed, find_profile, read_state, recover_stale_browser_locks, state_bytes,
+)
 from ..runner import run_profiles
 
 
@@ -41,6 +43,7 @@ def _setup_profile(profile_name: str, profiles_dir: str | Path) -> Profile:
 def _initialize_named_profile(profile: Profile) -> None:
     """Register a missing named profile without replacing other Brave accounts."""
     root = profile.user_data_dir
+    recover_stale_browser_locks(root)
     ensure_closed(root)
     state_path = root / "Local State"
     if state_path.is_symlink():
@@ -74,6 +77,7 @@ def _initialize_named_profile(profile: Profile) -> None:
         raise
 
 
+@task_result
 async def createProfile(profile_name: str, *, profiles_dir: str | Path = "./profiles",
                         executable: str | None = None, no_install: bool = False,
                         dry_run: bool = False) -> TaskResult:

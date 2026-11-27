@@ -48,19 +48,36 @@ def _send_telegram(token: str, chat_id: str, message: str) -> int | None:
     return result.get("result", {}).get("message_id")
 
 
+def _profile_name(profile: Profile) -> str:
+    name = profile.name
+    if profile.browser_display_name:
+        name += f" ({profile.browser_display_name})"
+    return name
+
+
 async def notify_attention(profile: Profile, platform: str, description: str) -> bool:
     """Send one plain-text alert; never replace the underlying workflow failure."""
+    return await _notify(profile, f"🔴 Attention needed\nProfile: {_profile_name(profile)}\n"
+                         f"Platform: {platform}\nDescription: {description}")
+
+
+async def notify_scheduler_event(profile: Profile, task: str, event: str, *, success=None, error="") -> bool:
+    headers = {"task_start": "Task started", "Task_finish": "Task finished", "task_errors": "Task error"}
+    message = f"{headers[event]}\nProfile: {_profile_name(profile)}\nTask: {task}"
+    if success is not None:
+        message += f"\nSuccess: {str(success).lower()}"
+    if error:
+        message += f"\nError: {error}"
+    return await _notify(profile, message)
+
+
+async def _notify(profile: Profile, message: str) -> bool:
     try:
         token, chat_id = _telegram_credentials()
         if not token or not chat_id:
             print("Telegram alert not sent: configure telegram_bot_token and telegram_chat_id in .env "
                   "or TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in the environment.", file=sys.stderr, flush=True)
             return False
-        name = profile.name
-        if profile.browser_display_name:
-            name += f" ({profile.browser_display_name})"
-        message = (f"🔴 Attention needed\nProfile: {name}\n"
-                   f"Platform: {platform}\nDescription: {description}")
         # Telegram's message limit is 4096 characters. Count UTF-16 units as
         # well so emoji cannot exceed the limit; do not send profile credentials.
         encoded = message.encode("utf-16-le")

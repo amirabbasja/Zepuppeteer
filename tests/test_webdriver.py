@@ -4,8 +4,9 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 import zipfile
 
 from zepuppeteer.brave import Profile, find_brave
@@ -25,7 +26,7 @@ HAS_PLAYWRIGHT = importlib.util.find_spec("playwright") is not None
 class WebdriverTests(unittest.IsolatedAsyncioTestCase):
     async def test_colab_workflow_launches_the_profile_selected_by_display_name(self):
         from playwright.async_api import async_playwright
-        from zepuppeteer.tasks.colab.open_notebook import run as open_notebook
+        from zepuppeteer.tasks.colab.start_runtime import run as start_runtime
 
         with tempfile.TemporaryDirectory(prefix="zepuppeteer-named-profile-") as temporary:
             root = Path(temporary)
@@ -40,7 +41,8 @@ class WebdriverTests(unittest.IsolatedAsyncioTestCase):
             (account / "profile.toml").write_text(
                 '[profile]\nbrave_browser_displayName="AI-acc5"\n'
                 '[profile.platforms.colab]\nlogin_username="account@example.test"\n'
-                'worker_url="https://colab.research.google.com/drive/named-test"\n')
+                'notebook_url="https://colab.research.google.com/drive/named-test"\n'
+                'notebook_name="Test notebook"\n')
             with patch("zepuppeteer.profiles.Path.home", return_value=root / "home"):
                 profiles = discover_profiles(root / "profiles")
 
@@ -54,16 +56,25 @@ class WebdriverTests(unittest.IsolatedAsyncioTestCase):
                     await route.fulfill(content_type="text/html", body='''<!doctype html>
                         <title>Test notebook - Colab</title><div role="menubar">File</div>
                         <main aria-label="Notebook">Notebook</main>
-                        <a role="button" aria-label="Google Account: Test (account@example.test)">Account</a>''')
+                        <a role="button" aria-label="Google Account: Test (account@example.test)">Account</a>
+                        <colab-connect-button><span>RAM</span><span>Disk</span></colab-connect-button>
+                        <div class="cell code" id="main-job"><textarea>train()</textarea><colab-run-button>
+                          <div class="cell-execution">Run cell</div></colab-run-button></div>
+                        <button onclick="document.querySelector('.cell-execution').classList.add('running')">
+                          Run all</button>''')
 
                 await ctx.browser.route("https://colab.research.google.com/**", respond)
-                return await open_notebook(ctx)
+                with patch("zepuppeteer.tasks.colab.start_runtime.asyncio", SimpleNamespace(sleep=AsyncMock())), \
+                        patch("zepuppeteer.tasks.colab.start_runtime.getRemainingQuota", AsyncMock(return_value={
+                            "remaining_quota": 10, "time_remaining": 6000,
+                        })):
+                    return await start_runtime(ctx)
 
-            workflow = Workflow("named-colab", (Step("open", "colab.open_notebook"),))
+            workflow = Workflow("named-colab", (Step("open", "colab.start_runtime"),))
             with StateStore(root / "runs.sqlite") as state:
                 async with async_playwright() as playwright:
                     summary = await run_workflow(
-                        playwright, profiles, BRAVE, workflow, {"colab.open_notebook": check_and_open},
+                        playwright, profiles, BRAVE, workflow, {"colab.start_runtime": check_and_open},
                         state, root / "artifacts", headless=True,
                     )
             self.assertEqual((summary.status, summary.succeeded), ("success", 1))
@@ -155,6 +166,7 @@ class WebdriverTests(unittest.IsolatedAsyncioTestCase):
 
             await page.goto("https://webdriver.test/next")
             self.assertTrue(await page.evaluate("window.webdriverWasUndefined"))
+            return {"success": True, "error": ""}
 
         with tempfile.TemporaryDirectory(prefix="zepuppeteer-webdriver-") as directory:
             async with async_playwright() as playwright:

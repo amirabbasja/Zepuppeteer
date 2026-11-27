@@ -1,6 +1,7 @@
 """Run-all readiness tests simulate cell execution locally; no notebook code runs."""
 
 import importlib.util
+from html import escape
 from pathlib import Path
 import tempfile
 import unittest
@@ -28,11 +29,15 @@ class ColabExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.browser.close)
         self.page = await self.browser.new_page()
 
-    async def fixture(self, script="", *, active="", code_cells=True):
-        cells = '''<div class="cell code" id="setup"><colab-run-button></colab-run-button></div>
-            <div class="cell code" id="main-job"><colab-run-button></colab-run-button>
+    async def fixture(self, script="", *, active="", code_cells=True, cleanup_source=None, source_mode="textarea"):
+        cells = '''<div class="cell code" id="setup"><textarea>setup()</textarea>
+                <colab-run-button></colab-run-button></div>
+            <div class="cell code" id="main-job"><textarea>train()</textarea><colab-run-button></colab-run-button>
                 <div class="output">Saved output from a previous run</div></div>
             <div class="cell text" id="trailing-markdown">Notes</div>''' if code_cells else ""
+        if cleanup_source is not None:
+            cells += f'''<div class="cell code" id="cleanup"><textarea>{escape(cleanup_source)}</textarea>
+                <colab-run-button></colab-run-button></div>'''
         html = f'''<title>Test - Colab</title>{cells}
             <div id="dialogs"></div>
             <button onclick="window.clicks++; {script}">Run all Run all cells in notebook</button>
@@ -43,6 +48,19 @@ class ColabExecutionTests(unittest.IsolatedAsyncioTestCase):
                 }}
                 window.indicator = id => document.getElementById(id).querySelector('colab-run-button')
                     .shadowRoot.querySelector('.cell-execution');
+            </script>'''
+        if source_mode == "monaco":
+            html += '''<script>
+                for (const cell of document.querySelectorAll('.cell.code')) {
+                    cell.dataset.source = cell.querySelector('textarea').value;
+                    const editor = document.createElement('div'); editor.className = 'monaco-editor';
+                    cell.prepend(editor); editor.append(cell.querySelector('textarea'));
+                    cell.querySelector('textarea').value = 'only a visible editor fragment';
+                }
+                window.monaco = {editor: {getEditors: () => [...document.querySelectorAll('.cell.code')].map(cell => ({
+                    getDomNode: () => cell.querySelector('.monaco-editor'),
+                    getModel: () => ({getValue: () => cell.dataset.source})
+                }))}};
             </script>'''
 
         async def respond(route):
@@ -62,6 +80,37 @@ class ColabExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cell_id, "main-job")
         self.assertEqual(await self.page.evaluate("window.clicks"), 1)
         self.assertEqual(await self.page.locator("#main-job colab-run-button .running").count(), 1)
+
+    async def test_training_start_does_not_wait_for_queued_cleanup(self):
+        await self.fixture("indicator('main-job').classList.add('running'); "
+                           "indicator('cleanup').classList.add('pending');",
+                           cleanup_source="#cleanup\nsave_results()")
+        cell_id = await ColabSite(self.page).run_all_and_wait_for_last_cell(timeout_seconds=0.5)
+        self.assertEqual(cell_id, "main-job")
+        self.assertEqual(await self.page.evaluate("window.clicks"), 1)
+        self.assertEqual(await self.page.locator("#cleanup colab-run-button .pending").count(), 1)
+
+    async def test_cleanup_marker_is_read_from_full_monaco_source(self):
+        await self.fixture("indicator('main-job').classList.add('running'); "
+                           "indicator('cleanup').classList.add('pending');",
+                           cleanup_source="#cleanup\nsave_results()", source_mode="monaco")
+        cell_id = await ColabSite(self.page).run_all_and_wait_for_last_cell(timeout_seconds=0.5)
+        self.assertEqual(cell_id, "main-job")
+
+    async def test_cleanup_only_notebook_is_not_started(self):
+        await self.fixture()
+        await self.page.locator('.cell.code textarea').evaluate_all(
+            "editors => editors.forEach(editor => editor.value = '#cleanup\\nsave_results()')")
+        with self.assertRaisesRegex(NeedsAttention, "no code cells outside #cleanup"):
+            await ColabSite(self.page).run_all_and_wait_for_last_cell(timeout_seconds=0.5)
+        self.assertEqual(await self.page.evaluate("window.clicks"), 0)
+
+    async def test_unreadable_source_is_not_used_as_startup_target(self):
+        await self.fixture()
+        await self.page.locator('#main-job textarea').evaluate("editor => editor.remove()")
+        with self.assertRaisesRegex(NeedsAttention, "full source"):
+            await ColabSite(self.page).run_all_and_wait_for_last_cell(timeout_seconds=0.5)
+        self.assertEqual(await self.page.evaluate("window.clicks"), 0)
 
     async def test_queued_last_cell_is_not_reported_as_started(self):
         await self.fixture("indicator('setup').classList.add('running'); indicator('main-job').classList.add('pending');")

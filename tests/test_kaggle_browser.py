@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from task_result_assertions import assert_task_failure
+
 from zepuppeteer.brave import find_brave, launch_options
 from zepuppeteer.models import NeedsAttention, Profile, TaskContext
 from zepuppeteer.tasks.kaggle.open_notebook import check_login, check_runtime_connection, run
@@ -187,6 +189,5 @@ class KaggleBrowserTests(unittest.IsolatedAsyncioTestCase):
             return await check_runtime_connection(page, timeout=0.1)
 
         with patch("zepuppeteer.tasks.kaggle.open_notebook.check_runtime_connection", side_effect=quick_check):
-            with self.assertRaisesRegex(NeedsAttention, "runtime is disconnected"):
-                await run(ctx)
+            await assert_task_failure(self, run(ctx), 'runtime is disconnected')
         self.assertFalse(self.browser.pages[-1].is_closed())

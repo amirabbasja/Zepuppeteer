@@ -1,0 +1,59 @@
+{
+    "timezone": "UTC",
+    "telegram_updates": {
+        "task_errors": true,
+        "task_start": false,
+        "Task_finish": false
+    },
+    "schemes": {
+        "standard": {
+            "tasks": {
+                "colab.start_runtime": {
+                    "type": "daily",
+                    "at": "09:00",
+                    "timeout_seconds": 1200
+                },
+                "kaggle.open_notebook": {
+                    "type": "interval",
+                    "every_minutes": 360,
+                    "tolerance_minutes": [-30, 30]
+                },
+                "weekly_kaggle": {
+                    "workflow": "kaggle",
+                    "type": "weekly",
+                    "days": ["monday"],
+                    "at": "12:00"
+                }
+            }
+        },
+        "light": {
+            "timezone": "Europe/London",
+            "tasks": {
+                "colab.start_runtime": {
+                    "type": "interval",
+                    "every_hours": 24,
+                    "timeout_seconds": 1200
+                }
+            }
+        }
+    },
+    "profiles": {
+        "account-1": {
+            "scheme": "standard"
+        },
+        "account-2": {
+            "scheme": "standard",
+            "overrides": {
+                "colab.start_runtime": {
+                    "at": "18:00"
+                },
+                "kaggle.open_notebook": {
+                    "enabled": false
+                }
+            }
+        },
+        "account-3": {
+            "scheme": "light"
+        }
+    }
+}

@@ -1,0 +1,10 @@
+name = "colab_stop_runtime"
+on_profile_failure = "continue"
+
+[[steps]]
+task = "colab.stop_runtime"
+timeout_seconds = 900
+retries = 0
+
+# Uses the same profile.platforms.colab settings as the other Colab tasks.
+# Allows time to interrupt execution, complete #cleanup, and delete the runtime.

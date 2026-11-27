@@ -50,10 +50,53 @@ class StaleBrowserLockTests(unittest.TestCase):
         transfer.recover_stale_browser_locks(self.data)
         self.assert_untouched()
 
-    def test_existing_socket_directory_prevents_recovery(self):
+    def test_empty_socket_directory_does_not_prevent_recovery(self):
         self.socket_dir.mkdir()
         transfer.recover_stale_browser_locks(self.data)
+        self.assertFalse((self.data / "SingletonLock").is_symlink())
+        self.assertTrue(self.socket_dir.is_dir())
+
+    def test_abandoned_socket_does_not_prevent_recovery(self):
+        self.socket_dir.mkdir()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as abandoned:
+            abandoned.bind(self.targets["SingletonSocket"])
+        transfer.recover_stale_browser_locks(self.data)
+        self.assertFalse((self.data / "SingletonLock").is_symlink())
+        self.assertTrue(Path(self.targets["SingletonSocket"]).exists())
+
+    def test_listening_socket_prevents_recovery(self):
+        self.socket_dir.mkdir()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(self.targets["SingletonSocket"])
+            listener.listen(1)
+            transfer.recover_stale_browser_locks(self.data)
         self.assert_untouched()
+
+    def test_socket_inspection_error_prevents_recovery(self):
+        self.socket_dir.mkdir()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as abandoned:
+            abandoned.bind(self.targets["SingletonSocket"])
+        with patch.object(transfer.socket, "socket", side_effect=PermissionError("Cannot inspect socket")):
+            transfer.recover_stale_browser_locks(self.data)
+        self.assert_untouched()
+
+    def test_missing_socket_link_after_interrupted_startup_is_recovered(self):
+        (self.data / "SingletonSocket").unlink()
+        transfer.recover_stale_browser_locks(self.data)
+        self.assertFalse((self.data / "SingletonLock").is_symlink())
+        backup, = self.data.glob("SingletonLocks.backup-*")
+        self.assertEqual(os.readlink(backup / "SingletonLock"), self.targets["SingletonLock"])
+        self.assertEqual(os.readlink(backup / "SingletonCookie"), self.targets["SingletonCookie"])
+
+    def test_same_host_dead_process_is_recovered(self):
+        lock = self.data / "SingletonLock"
+        lock.unlink()
+        lock.symlink_to("current-studio-96984")
+        with patch.object(transfer.os, "kill", side_effect=ProcessLookupError):
+            transfer.recover_stale_browser_locks(self.data)
+        self.assertFalse(lock.is_symlink())
+        backup, = self.data.glob("SingletonLocks.backup-*")
+        self.assertEqual(os.readlink(backup / "SingletonLock"), "current-studio-96984")
 
     def test_same_host_and_malformed_locks_are_not_recovered(self):
         lock = self.data / "SingletonLock"

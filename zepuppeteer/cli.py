@@ -6,12 +6,14 @@ from dataclasses import asdict
 import importlib.util
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import signal
 import sys
 
 from .brave import find_brave, install_brave
+from .models import normalize_task_result
 from .profiles import discover_profiles, select_profiles
 from .runner import run_profiles, run_workflow  # Keep the original public runner import working.
 from .state import StateStore, read_history
@@ -52,6 +54,13 @@ def _selection_arguments(result):
     result.add_argument("--tag", action="append", help="Require this profile tag; repeatable")
 
 
+def _positive_seconds(value):
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("Must be a finite positive number of seconds.")
+    return seconds
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
         description="Run web automation workflows across groups of persistent Brave profiles.",
@@ -65,6 +74,17 @@ def parser() -> argparse.ArgumentParser:
     workflow.add_argument("--state-db", default="./data/runs.sqlite", help="Execution history database")
     workflow.add_argument("--artifacts-dir", default="./artifacts", help="Task output and failure evidence root")
     workflow.add_argument("--no-trace", action="store_true", help="Disable browser trace recording")
+    schedule = commands.add_parser("schedule", help="Run due tasks from JSON schemes and profile overrides")
+    _profile_arguments(schedule)
+    _selection_arguments(schedule)
+    _browser_arguments(schedule)
+    schedule.add_argument("--schedule", default="./schedules/schedule.json", help="JSON schedule configuration")
+    schedule.add_argument("--poll-seconds", type=_positive_seconds, default=30,
+                          help="Seconds between due-task scans (default: 30)")
+    schedule.add_argument("--once", action="store_true", help="Run currently due tasks once, then exit")
+    schedule.add_argument("--state-db", default="./data/runs.sqlite", help="Schedule state and execution history")
+    schedule.add_argument("--artifacts-dir", default="./artifacts", help="Task output and failure evidence root")
+    schedule.add_argument("--no-trace", action="store_true", help="Disable browser trace recording")
     profiles = commands.add_parser("profiles", help="List selected profiles without opening Brave")
     _profile_arguments(profiles)
     _selection_arguments(profiles)
@@ -116,24 +136,30 @@ async def run(args) -> None:
     command = getattr(args, "command", None)
     if command in {"openProfile", "open-profile"}:
         from .tasks.openProfile import openProfile
-        await openProfile(args.profile_name, profiles_dir=args.profiles_dir, executable=args.executable,
-                          dry_run=args.dry_run)
+        result = await openProfile(args.profile_name, profiles_dir=args.profiles_dir, executable=args.executable,
+                                   dry_run=args.dry_run)
+        if not normalize_task_result(result).success:
+            raise RuntimeError(result["error"])
         return
     if command in {"createProfile", "create-profile"}:
         from .tasks.createProfile import createProfile
-        await createProfile(args.profile_name, profiles_dir=args.profiles_dir, executable=args.executable,
-                            no_install=args.no_install, dry_run=args.dry_run)
+        result = await createProfile(args.profile_name, profiles_dir=args.profiles_dir, executable=args.executable,
+                                     no_install=args.no_install, dry_run=args.dry_run)
+        if not normalize_task_result(result).success:
+            raise RuntimeError(result["error"])
         return
     if command == "vpnCheck":
         from .tasks.vpnCheck import vpnCheck
-        await vpnCheck(args.profile_name, profiles_dir=args.profiles_dir, timeout=args.timeout, url=args.url)
+        result = await vpnCheck(args.profile_name, profiles_dir=args.profiles_dir, timeout=args.timeout, url=args.url)
+        if not normalize_task_result(result).success:
+            raise RuntimeError(result["error"])
         return
     if command == "history":
         print(json.dumps(read_history(args.state_db, limit=args.limit, run_id=args.run_id), indent=2))
         return
-    profiles = discover_profiles(args.profiles_dir, args.layout)
+    available_profiles = discover_profiles(args.profiles_dir, args.layout)
     profiles = select_profiles(
-        profiles, group=getattr(args, "group", None),
+        available_profiles, group=getattr(args, "group", None),
         groups_file=Path(getattr(args, "config_dir", "config")) / "groups.toml",
         names=getattr(args, "profile", None), tags=getattr(args, "tag", None),
         include_disabled=getattr(args, "include_disabled", False))
@@ -145,8 +171,23 @@ async def run(args) -> None:
         return
     workflow = load_workflow(workflow_path(args.workflow, args.config_dir)) if command == "run" else None
     tasks = resolve_tasks(workflow) if workflow else None
+    scheduled_jobs = []
+    if command == "schedule":
+        from .schedule_config import load_schedule
+        from .scheduler import ScheduleStore, run_scheduler, schedule_plan, scheduler_lock
+
+        selected = {profile.name for profile in profiles}
+        scheduled_jobs = [job for job in load_schedule(args.schedule, available_profiles, args.config_dir)
+                          if job.profile.name in selected]
+        if not scheduled_jobs:
+            raise ValueError("No enabled scheduled tasks match the selected profiles.")
+        assigned = {job.profile.name for job in scheduled_jobs}
+        profiles = [profile for profile in profiles if profile.name in assigned]
+        tasks = {}
+        for job in scheduled_jobs:
+            tasks.update(resolve_tasks(job.workflow))
     task_filename = getattr(args, "task", None)
-    if args.headless and not workflow and not task_filename and not args.dry_run:
+    if args.headless and not workflow and not scheduled_jobs and not task_filename and not args.dry_run:
         raise ValueError("--headless requires --task so the browser can finish automatically.")
     executable = find_brave(args.executable)
     if args.dry_run:
@@ -156,6 +197,11 @@ async def run(args) -> None:
         }
         if workflow:
             plan["workflow"] = asdict(workflow)
+            plan["state_db"] = str(Path(args.state_db).expanduser().resolve())
+            plan["artifacts_dir"] = str(Path(args.artifacts_dir).expanduser().resolve())
+        if scheduled_jobs:
+            plan["schedule"] = str(Path(args.schedule).expanduser().resolve())
+            plan["scheduled_tasks"] = schedule_plan(scheduled_jobs, args.state_db)
             plan["state_db"] = str(Path(args.state_db).expanduser().resolve())
             plan["artifacts_dir"] = str(Path(args.artifacts_dir).expanduser().resolve())
         print(json.dumps(plan, indent=2))
@@ -185,6 +231,22 @@ async def run(args) -> None:
             if summary.failed:
                 raise RuntimeError(f"Workflow {workflow.name} failed for {summary.failed} profile(s); "
                                    f"inspect history with --run-id {summary.run_id}.")
+        elif scheduled_jobs:
+            with scheduler_lock(args.state_db), ScheduleStore(args.state_db) as state:
+                async def execute(job):
+                    return await run_workflow(playwright, [job.profile], executable, job.workflow, tasks, state,
+                                              args.artifacts_dir, headless=args.headless, trace=not args.no_trace,
+                                              retry_tasks=False, attention_notifications=False,
+                                              run_id=state.entry(job)["run_id"], resume=True)
+
+                print(f"Watching {len(scheduled_jobs)} scheduled task(s); poll interval {args.poll_seconds:g}s.",
+                      flush=True)
+                from .telegram_bot import telegram_scheduler_bot
+                async with telegram_scheduler_bot(scheduled_jobs, state, enabled=not args.once):
+                    failed = await run_scheduler(scheduled_jobs, execute, state,
+                                                 poll_seconds=args.poll_seconds, once=args.once)
+            if failed:
+                raise RuntimeError(f"{failed} scheduled task(s) failed; inspect workflow history for details.")
         else:
             await run_profiles(playwright, profiles, executable, task, args.headless)
 

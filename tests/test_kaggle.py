@@ -5,6 +5,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from task_result_assertions import assert_task_failure
+
 from zepuppeteer.models import NeedsAttention, Profile, TaskContext
 from zepuppeteer.tasks.kaggle.open_notebook import run
 from zepuppeteer.websites.kaggle import validate_notebook_url
@@ -91,12 +93,10 @@ class KaggleTaskTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_platform_and_settings_are_rejected_before_opening_a_tab(self):
         self.manifest.write_text('[profile.platforms]\nkaggle="invalid"')
-        with self.assertRaisesRegex(ValueError, "TOML table"):
-            await run(self.ctx)
+        await assert_task_failure(self, run(self.ctx), 'TOML table')
         self.write_manifest()
         ctx = replace(self.ctx, profile=replace(self.ctx.profile, settings={"kaggle": "invalid"}))
-        with self.assertRaisesRegex(ValueError, "settings.kaggle"):
-            await run(ctx)
+        await assert_task_failure(self, run(ctx), 'settings.kaggle')
         self.browser.new_page.assert_not_awaited()
 
     async def test_required_values_are_validated_before_opening_a_tab(self):
@@ -104,14 +104,12 @@ class KaggleTaskTests(unittest.IsolatedAsyncioTestCase):
                        {"url": None}, {"url": '"https://wrong.test/"'}, {"name": '" "'}, {"name": "42"}):
             with self.subTest(values=values):
                 self.write_manifest(**values)
-                with self.assertRaises(ValueError):
-                    await run(self.ctx)
+                await assert_task_failure(self, run(self.ctx))
         self.browser.new_page.assert_not_awaited()
 
     async def test_missing_notebook_name_requires_attention_before_opening_a_tab(self):
         self.write_manifest(name=None)
-        with self.assertRaisesRegex(NeedsAttention, "notebook_name"):
-            await run(self.ctx)
+        await assert_task_failure(self, run(self.ctx), 'notebook_name')
         self.browser.new_page.assert_not_awaited()
 
     async def test_workflow_params_and_legacy_settings_do_not_override_manifest(self):
@@ -124,15 +122,13 @@ class KaggleTaskTests(unittest.IsolatedAsyncioTestCase):
         for status in ("logged_out", "wrong_account", "unknown"):
             with self.subTest(status=status):
                 self.login.return_value = status
-                with self.assertRaisesRegex(NeedsAttention, status):
-                    await run(self.ctx)
+                await assert_task_failure(self, run(self.ctx), status)
         self.runtime.assert_not_awaited()
         self.page.close.assert_not_awaited()
 
     async def test_wrong_notebook_name_requires_attention_and_preserves_page(self):
         self.page.title.return_value = "Other Notebook | Kaggle"
-        with self.assertRaisesRegex(NeedsAttention, "name mismatch"):
-            await run(self.ctx)
+        await assert_task_failure(self, run(self.ctx), 'name mismatch')
         self.runtime.assert_not_awaited()
         self.page.close.assert_not_awaited()
 
@@ -146,13 +142,11 @@ class KaggleTaskTests(unittest.IsolatedAsyncioTestCase):
         for status in ("disconnected", "connecting", "unknown"):
             with self.subTest(status=status):
                 self.runtime.return_value = status
-                with self.assertRaisesRegex(NeedsAttention, f"runtime is {status}"):
-                    await run(self.ctx)
+                await assert_task_failure(self, run(self.ctx), f'runtime is {status}')
         self.page.close.assert_not_awaited()
 
     async def test_navigation_failure_preserves_page_for_runner_evidence(self):
         self.site.open_notebook.side_effect = NeedsAttention("Sign-in required")
-        with self.assertRaisesRegex(NeedsAttention, "Sign-in"):
-            await run(self.ctx)
+        await assert_task_failure(self, run(self.ctx), 'Sign-in')
         self.login.assert_not_awaited()
         self.page.close.assert_not_awaited()

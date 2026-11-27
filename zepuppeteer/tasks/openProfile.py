@@ -7,12 +7,13 @@ from pathlib import Path
 import shlex
 
 from ..brave import browser_environment, find_brave, profile_network
-from ..models import TaskResult
+from ..models import TaskResult, task_result
 from ..profiles import load_profile
 from ..vpn import vpn_required
 from .vpnCheck import _stop
 
 
+@task_result
 async def openProfile(profile_name: str, *, profiles_dir: str | Path = "./profiles",
                       executable: str | None = None, dry_run: bool = False) -> TaskResult:
     """Launch native Brave with the selected account's existing browser data."""
@@ -32,7 +33,7 @@ async def openProfile(profile_name: str, *, profiles_dir: str | Path = "./profil
         raise RuntimeError("Brave is not installed. Install Brave or supply --executable.")
     command = [executable, f"--user-data-dir={profile.user_data_dir}",
                f"--profile-directory={profile.profile_directory or 'Default'}", "--new-window",
-               "--start-fullscreen"]
+               "--start-maximized"]
     outputs = {"profile": profile.name, "user_data_dir": str(profile.user_data_dir),
                "profile_directory": profile.profile_directory or "Default",
                "browser_display_name": profile.browser_display_name, "command": command,

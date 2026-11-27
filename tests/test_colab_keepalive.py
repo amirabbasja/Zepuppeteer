@@ -11,10 +11,10 @@ from unittest.mock import AsyncMock, call, patch
 
 from zepuppeteer.brave import find_brave, launch_options
 from zepuppeteer.models import NeedsAttention, Profile
-from zepuppeteer.tasks.colab.open_notebook import keepAlive
+from zepuppeteer.tasks.colab.start_runtime import keepAlive
 
 
-TASK = "zepuppeteer.tasks.colab.open_notebook"
+TASK = "zepuppeteer.tasks.colab.start_runtime"
 BRAVE = find_brave()
 
 

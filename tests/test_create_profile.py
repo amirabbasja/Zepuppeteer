@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from task_result_assertions import assert_task_failure
+
 from zepuppeteer.brave import find_brave, launch_options
 from zepuppeteer.cli import main
 from zepuppeteer.config import read_toml
@@ -44,8 +46,8 @@ class CreateProfileTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_names_cannot_escape_or_hide_from_discovery(self):
         for name in ("", " ", ".", "..", ".hidden", "../outside", "/absolute", "a/b", "a\\b", "a\x00b"):
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "single directory name"):
-                await createProfile(name, profiles_dir=self.root, dry_run=True)
+            with self.subTest(name=name):
+                await assert_task_failure(self, createProfile(name, profiles_dir=self.root, dry_run=True), 'single directory name')
         self.assertFalse(self.root.exists())
 
     async def test_existing_configuration_can_be_previewed_without_changes(self):
@@ -66,37 +68,27 @@ class CreateProfileTests(unittest.IsolatedAsyncioTestCase):
         (self.root / "linked").symlink_to(folder, target_is_directory=True)
         (self.root / "dangling").symlink_to(self.root / "missing", target_is_directory=True)
         for name in ("linked", "dangling"):
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "symlinked"):
-                await createProfile(name, profiles_dir=self.root, dry_run=True)
+            with self.subTest(name=name):
+                await assert_task_failure(self, createProfile(name, profiles_dir=self.root, dry_run=True), 'symlinked')
         (self.root / "file").write_text("keep")
-        with self.assertRaisesRegex(ValueError, "Not a profile directory"):
-            await createProfile("file", profiles_dir=self.root, dry_run=True)
+        await assert_task_failure(self, createProfile('file', profiles_dir=self.root, dry_run=True), 'Not a profile directory')
         (folder / "src").symlink_to(self.root / "missing", target_is_directory=True)
-        with self.assertRaisesRegex(ValueError, "symlinked"):
-            await createProfile("existing", profiles_dir=self.root, dry_run=True)
+        await assert_task_failure(self, createProfile('existing', profiles_dir=self.root, dry_run=True), 'symlinked')
         (folder / "src").unlink()
         (folder / "profile.toml").symlink_to(self.root / "file")
-        with self.assertRaisesRegex(ValueError, "symlinked"):
-            await createProfile("existing", profiles_dir=self.root, dry_run=True)
+        await assert_task_failure(self, createProfile('existing', profiles_dir=self.root, dry_run=True), 'symlinked')
 
     async def test_native_brave_root_is_rejected_before_creation(self):
         self.root.mkdir()
         (self.root / "Local State").write_text("{}")
-        with self.assertRaisesRegex(ValueError, "managed profiles directory"):
-            await createProfile("new", profiles_dir=self.root, dry_run=True)
+        await assert_task_failure(self, createProfile('new', profiles_dir=self.root, dry_run=True), 'managed profiles directory')
         self.assertFalse((self.root / "new").exists())
 
     async def test_missing_display_or_browser_does_not_create_profile(self):
-        with patch(f"{MODULE}.find_brave", return_value="/brave"), \
-                patch(f"{MODULE}.os.getuid", return_value=1000, create=True), \
-                patch.dict(os.environ, {}, clear=True), \
-                self.assertRaisesRegex(RuntimeError, "desktop display"):
-            await createProfile("new", profiles_dir=self.root)
-        with patch(f"{MODULE}.find_brave", return_value=None), \
-                patch(f"{MODULE}.os.getuid", return_value=1000, create=True), \
-                patch.dict(os.environ, {"DISPLAY": ":0"}), \
-                self.assertRaisesRegex(RuntimeError, "Brave is not installed"):
-            await createProfile("new", profiles_dir=self.root, no_install=True)
+        with patch(f'{MODULE}.find_brave', return_value='/brave'), patch(f'{MODULE}.os.getuid', return_value=1000, create=True), patch.dict(os.environ, {}, clear=True):
+            await assert_task_failure(self, createProfile('new', profiles_dir=self.root), 'desktop display')
+        with patch(f'{MODULE}.find_brave', return_value=None), patch(f'{MODULE}.os.getuid', return_value=1000, create=True), patch.dict(os.environ, {'DISPLAY': ':0'}):
+            await assert_task_failure(self, createProfile('new', profiles_dir=self.root, no_install=True), 'Brave is not installed')
         self.assertFalse(self.root.exists())
 
     @contextlib.asynccontextmanager
@@ -214,8 +206,7 @@ class CreateProfileTests(unittest.IsolatedAsyncioTestCase):
         for contents in ('enabled="false"', '[profile]\nbrave_browser_displayName=""', 'broken=['):
             manifest.write_text(contents)
             with self.subTest(contents=contents), patch(f"{MODULE}.find_brave") as finder:
-                with self.assertRaises(ValueError):
-                    await createProfile("acc-5", profiles_dir=self.root)
+                await assert_task_failure(self, createProfile('acc-5', profiles_dir=self.root))
                 finder.assert_not_called()
                 self.assertEqual(manifest.read_text(), contents)
                 self.assertFalse((folder / "src").exists())
@@ -260,6 +251,47 @@ class CreateProfileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manifest.read_bytes(), original)
         self.assertFalse((folder / "src").exists())
 
+    async def test_named_setup_recovers_shutdown_locks_before_registration_or_reopening(self):
+        folder, home, brave = self.named_account()
+        (brave / "Default").mkdir(parents=True)
+        cookies = brave / "Default/Cookies"
+        cookies.write_bytes(b"personal session")
+        state = {"profile": {"info_cache": {"Default": {"name": "Personal"}}}}
+        (brave / "Local State").write_text(json.dumps(state))
+        original_manifest = (folder / "profile.toml").read_bytes()
+        targets = {"SingletonLock": "previous-studio-60202",
+                   "SingletonSocket": str(home / "missing-tmp/SingletonSocket"),
+                   "SingletonCookie": "123456789"}
+        with patch("zepuppeteer.profiles.Path.home", return_value=home), \
+                patch("zepuppeteer.profile_transfer.socket.gethostname", return_value="current-studio"), \
+                patch("zepuppeteer.profile_transfer._no_local_browser", return_value=True):
+            for already_registered in (False, True):
+                with self.subTest(already_registered=already_registered):
+                    for name, target in targets.items():
+                        (brave / name).symlink_to(target)
+                    original_state = (brave / "Local State").read_bytes()
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        await createProfile("acc-5", profiles_dir=self.root, dry_run=True)
+                    for name, target in targets.items():
+                        self.assertEqual(os.readlink(brave / name), target)
+                    self.assertEqual((brave / "Local State").read_bytes(), original_state)
+
+                    _, options = await self.finish_setup("acc-5")
+                    self.assertEqual(options["user_data_dir"], str(brave))
+                    self.assertIn("--profile-directory=Profile 1", options["args"])
+                    for name in targets:
+                        self.assertFalse((brave / name).is_symlink())
+                    if already_registered:
+                        self.assertEqual((brave / "Local State").read_bytes(), original_state)
+        backups = list(brave.glob("SingletonLocks.backup-*"))
+        self.assertEqual(len(backups), 2)
+        for backup in backups:
+            for name, target in targets.items():
+                self.assertEqual(os.readlink(backup / name), target)
+        self.assertEqual(cookies.read_bytes(), b"personal session")
+        self.assertEqual((folder / "profile.toml").read_bytes(), original_manifest)
+        self.assertFalse((folder / "src").exists())
+
     async def test_named_setup_preserves_other_profiles_and_avoids_directory_collisions(self):
         folder, home, brave = self.named_account()
         (brave / "Default").mkdir(parents=True)
@@ -285,9 +317,8 @@ class CreateProfileTests(unittest.IsolatedAsyncioTestCase):
         _, home, brave = self.named_account()
         with patch("zepuppeteer.profiles.Path.home", return_value=home):
             async with self.session():
-                with patch(f"{MODULE}.ensure_closed", side_effect=RuntimeError("Brave is running")), \
-                        self.assertRaisesRegex(RuntimeError, "Brave is running"):
-                    await createProfile("acc-5", profiles_dir=self.root)
+                with patch(f'{MODULE}.ensure_closed', side_effect=RuntimeError('Brave is running')):
+                    await assert_task_failure(self, createProfile('acc-5', profiles_dir=self.root), 'Brave is running')
         self.assertFalse(brave.exists())
 
     async def test_failed_named_registration_preserves_state_and_can_be_retried(self):
@@ -304,9 +335,8 @@ class CreateProfileTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("zepuppeteer.profiles.Path.home", return_value=home):
             async with self.session():
-                with patch(f"{MODULE}.atomic_write", side_effect=fail_registration), \
-                        self.assertRaisesRegex(OSError, "Cannot save browser metadata"):
-                    await createProfile("acc-5", profiles_dir=self.root)
+                with patch(f'{MODULE}.atomic_write', side_effect=fail_registration):
+                    await assert_task_failure(self, createProfile('acc-5', profiles_dir=self.root), 'Cannot save browser metadata')
             self.assertEqual(state_path.read_bytes(), original)
             self.assertFalse((brave / "Profile 1").exists())
             _, options = await self.finish_setup("acc-5")
@@ -320,13 +350,11 @@ class CreateProfileTests(unittest.IsolatedAsyncioTestCase):
                                                         "Profile 1": {"name": "AI-acc5"}}}})
         state_path.write_text(original)
         with patch("zepuppeteer.profiles.Path.home", return_value=home):
-            with self.assertRaisesRegex(ValueError, "Multiple Brave profiles"):
-                await createProfile("acc-5", profiles_dir=self.root, dry_run=True)
+            await assert_task_failure(self, createProfile('acc-5', profiles_dir=self.root, dry_run=True), 'Multiple Brave profiles')
             self.assertEqual(state_path.read_text(), original)
             state_path.rename(brave / "saved-state")
             state_path.symlink_to(brave / "saved-state")
-            with self.assertRaisesRegex(ValueError, "symlinked"):
-                await createProfile("acc-5", profiles_dir=self.root, dry_run=True)
+            await assert_task_failure(self, createProfile('acc-5', profiles_dir=self.root, dry_run=True), 'symlinked')
             self.assertEqual((brave / "saved-state").read_text(), original)
 
     async def test_cancellation_closes_browser_and_keeps_created_profile(self):
@@ -342,8 +370,7 @@ class CreateProfileTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_launch_failure_keeps_profile_for_recovery(self):
         async with self.session(launch_error=RuntimeError("Browser failed")):
-            with self.assertRaisesRegex(RuntimeError, "Browser failed"):
-                await createProfile("new", profiles_dir=self.root)
+            await assert_task_failure(self, createProfile('new', profiles_dir=self.root), 'Browser failed')
         self.assertEqual(discover_profiles(self.root)[0].name, "new")
         await self.finish_setup("new")
 
@@ -369,7 +396,11 @@ class CreateProfileBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_named_profile_retains_display_name_and_browser_session(self):
         await self.check_saved_session('[profile]\nbrave_browser_displayName="AI-acc5"\n')
 
-    async def check_saved_session(self, metadata=None):
+    async def test_named_profile_recovers_shutdown_locks_and_retains_browser_session(self):
+        await self.check_saved_session('[profile]\nbrave_browser_displayName="AI-acc5"\n',
+                                       recover_after_shutdown=True)
+
+    async def check_saved_session(self, metadata=None, *, recover_after_shutdown=False):
         from playwright.async_api import async_playwright
 
         with tempfile.TemporaryDirectory(prefix="zepuppeteer-create-browser-") as temporary:
@@ -382,7 +413,10 @@ class CreateProfileBrowserTests(unittest.IsolatedAsyncioTestCase):
                 async def respond(route):
                     await route.fulfill(body="<title>Local login fixture</title>", content_type="text/html")
 
+                setup_sessions = 0
+
                 async def login_session(_playwright, profiles, executable):
+                    nonlocal setup_sessions
                     # Exercise the manual setup lifecycle with a disposable headless browser.
                     from zepuppeteer.runner import run_profiles
 
@@ -390,18 +424,31 @@ class CreateProfileBrowserTests(unittest.IsolatedAsyncioTestCase):
                         await context.route("**/*", respond)
                         page = await context.new_page()
                         await page.goto("https://login.example.test/")
+                        if setup_sessions:
+                            self.assertEqual(await page.evaluate("localStorage.getItem('account')"), "saved")
+                            self.assertTrue(any(cookie["name"] == "login" and cookie["value"] == "saved"
+                                                for cookie in await context.cookies("https://login.example.test/")))
                         await page.evaluate("localStorage.setItem('account', 'saved')")
                         await context.add_cookies([{"name": "login", "value": "saved",
                                                    "url": "https://login.example.test/",
                                                    "expires": time.time() + 3600}])
+                        return {"success": True, "error": ""}
 
                     await run_profiles(_playwright, profiles, executable, task=login, headless=True)
+                    setup_sessions += 1
 
                 with patch(f"{MODULE}.run_profiles", side_effect=login_session), \
                         patch("zepuppeteer.profiles.Path.home", return_value=Path(temporary) / "home"), \
                         patch.dict(os.environ, {"DISPLAY": ":0"}), contextlib.redirect_stdout(io.StringIO()):
                     await createProfile("new", profiles_dir=root, executable=BRAVE, no_install=True)
                     profile, = discover_profiles(root)
+                    if recover_after_shutdown:
+                        (profile.user_data_dir / "SingletonLock").symlink_to("previous-studio-60202")
+                        (profile.user_data_dir / "SingletonSocket").symlink_to(
+                            Path(temporary) / "missing-tmp/SingletonSocket")
+                        (profile.user_data_dir / "SingletonCookie").symlink_to("123456789")
+                        await createProfile("new", profiles_dir=root, executable=BRAVE, no_install=True)
+                        self.assertEqual(len(list(profile.user_data_dir.glob("SingletonLocks.backup-*"))), 1)
                 if metadata is not None:
                     self.assertEqual(manifest.read_text(), metadata)
                 if profile.browser_display_name:

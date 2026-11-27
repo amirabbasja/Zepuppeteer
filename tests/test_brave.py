@@ -223,6 +223,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             if seen:
                 contexts[0].close.assert_awaited_once()
             seen.append(profile.name)
+            return {"success": True, "error": ""}
 
         launch = AsyncMock(side_effect=contexts)
         playwright = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
@@ -238,6 +239,17 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         task = AsyncMock(side_effect=RuntimeError("Task failed"))
         profiles = [Profile(name, Path("/tmp") / name) for name in ["one", "two"]]
         with self.assertRaisesRegex(RuntimeError, "Task failed"):
+            await run_profiles(playwright, profiles, "/brave", task, headless=True)
+        context.close.assert_awaited_once()
+        launch.assert_awaited_once()
+
+    async def test_reported_task_failure_closes_context_and_stops_next_profile(self):
+        context = self.context()
+        launch = AsyncMock(return_value=context)
+        playwright = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
+        task = AsyncMock(return_value={"success": False, "error": "Task needs attention"})
+        profiles = [Profile(name, Path("/tmp") / name) for name in ("one", "two")]
+        with self.assertRaisesRegex(RuntimeError, "Task needs attention"):
             await run_profiles(playwright, profiles, "/brave", task, headless=True)
         context.close.assert_awaited_once()
         launch.assert_awaited_once()

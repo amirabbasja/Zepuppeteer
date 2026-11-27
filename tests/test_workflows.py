@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from zepuppeteer.models import NeedsAttention, Profile, Step, TaskResult, Workflow
+from zepuppeteer.models import NeedsAttention, Profile, Step, TaskResult, Workflow, task_result
 from zepuppeteer.runner import run_workflow
 from zepuppeteer.state import StateStore, read_history
 from zepuppeteer.workflows import load_workflow, resolve_tasks, workflow_path
@@ -99,6 +99,71 @@ class WorkflowRunnerTests(unittest.IsolatedAsyncioTestCase):
         run_id = run_id or read_history(self.state.path)[0]["id"]
         return read_history(self.state.path, run_id=run_id)
 
+    async def test_plain_dictionary_results_are_returned_in_summary_and_history(self):
+        task = AsyncMock(return_value={"success": True, "error": "", "outputs": {"value": 3}})
+        summary = await self.execute([Step("one", "task")], {"task": task}, profiles=self.profiles[:1])
+        result = summary.results["one"]["one"]
+        self.assertIs(result["success"], True)
+        self.assertEqual(result["error"], "")
+        self.assertEqual(result["outputs"], {"value": 3})
+        self.assertEqual(self.details(summary.run_id)["steps"][0]["result"], result)
+
+    async def test_reported_failure_preserves_exact_attention_text_and_skips_remaining_steps(self):
+        task = AsyncMock(return_value={"success": False, "error": "Complete MFA for this profile."})
+        later = AsyncMock(return_value={"success": True, "error": ""})
+        summary = await self.execute([Step("one", "colab.start_runtime", retries=3, retry_safe=True),
+                                      Step("later", "later")],
+                                     {"colab.start_runtime": task, "later": later}, profiles=self.profiles[:1])
+        task.assert_awaited_once()
+        later.assert_not_awaited()
+        self.notifier.assert_awaited_once_with(self.profiles[0], "colab", "Complete MFA for this profile.")
+        result = summary.results["one"]["one"]
+        self.assertIs(result["success"], False)
+        self.assertEqual(result["error"], "Complete MFA for this profile.")
+        self.assertEqual(summary.results["one"]["later"]["status"], "skipped")
+
+    async def test_decorated_ordinary_failure_does_not_send_attention_alert(self):
+        @task_result
+        async def task(ctx):
+            raise ValueError("The configuration is invalid.")
+        summary = await self.execute([Step("one", "task")], {"task": task}, profiles=self.profiles[:1])
+        self.assertIs(summary.results["one"]["one"]["success"], False)
+        self.assertEqual(summary.results["one"]["one"]["error"], "The configuration is invalid.")
+        self.notifier.assert_not_awaited()
+
+    async def test_scheduled_execution_disables_immediate_retries(self):
+        task = AsyncMock(side_effect=RuntimeError("Temporary error"))
+        summary = await run_workflow(self.playwright, self.profiles[:1], "/brave",
+            Workflow("scheduled", (Step("one", "task", retries=3, retry_safe=True),)), {"task": task},
+            self.state, self.root / "artifacts", headless=True, retry_tasks=False)
+        self.assertEqual(summary.failed, 1)
+        task.assert_awaited_once()
+        self.assertEqual(self.details(summary.run_id)["steps"][0]["attempts"], 1)
+
+    async def test_scheduler_shutdown_preserves_pending_steps_for_restart(self):
+        workflow = Workflow("scheduled", (Step("first", "first"), Step("active", "active"), Step("last", "last")))
+        first = AsyncMock(return_value=TaskResult(outputs={"saved": True}))
+        active = AsyncMock(side_effect=asyncio.CancelledError)
+        last = AsyncMock(return_value=TaskResult())
+        async def run(state):
+            return await run_workflow(self.playwright, self.profiles[:1], "/brave", workflow,
+                {"first": first, "active": active, "last": last}, state, self.root / "artifacts",
+                headless=True, trace=False, run_id="scheduled-checkpoint", resume=True)
+        with self.assertRaises(asyncio.CancelledError):
+            await run(self.state)
+        details = self.details("scheduled-checkpoint")
+        self.assertEqual([step["status"] for step in details["steps"]], ["success", "cancelled", "pending"])
+        last.assert_not_awaited()
+        active.side_effect = None
+        active.return_value = TaskResult()
+        with StateStore(self.state.path) as reopened:
+            result = await run(reopened)
+        self.assertEqual(result.status, "success")
+        first.assert_awaited_once()
+        self.assertEqual(active.await_count, 2)
+        last.assert_awaited_once()
+        self.assertEqual([step["attempts"] for step in self.details(result.run_id)["steps"]], [1, 2, 1])
+
     async def test_pipeline_passes_outputs_and_opens_each_profile_only_once(self):
         seen = []
         async def first(ctx):
@@ -125,6 +190,46 @@ class WorkflowRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.launch.await_count, 2)
         for context in self.contexts:
             context.close.assert_awaited_once()
+
+    async def test_colab_session_stops_two_hours_after_successful_startup(self):
+        from zepuppeteer.tasks.colab.runtime_keep_alive import run as keep_alive
+
+        module = "zepuppeteer.tasks.colab.runtime_keep_alive"
+        workflow = load_workflow("config/workflows/colab_session.toml")
+        elapsed = 0
+        actions = []
+        page = SimpleNamespace(close=AsyncMock())
+
+        async def start(ctx):
+            nonlocal elapsed
+            elapsed += 180  # Connection and startup are outside the two-hour window.
+            return TaskResult(outputs={"job_started": True})
+
+        async def sleep(delay):
+            nonlocal elapsed
+            elapsed += delay
+
+        async def action(page, task_number):
+            actions.append(elapsed)
+            return task_number
+
+        async def stop(ctx):
+            self.assertEqual(elapsed, 180 + 7200)
+            self.assertEqual(ctx.inputs["actions_performed"], 8)
+            page.close.assert_awaited_once()
+            return TaskResult(outputs={"runtime_stopped": True})
+
+        with patch(f"{module}.time", SimpleNamespace(monotonic=lambda: elapsed)), \
+                patch(f"{module}.asyncio", SimpleNamespace(sleep=sleep)), \
+                patch(f"{module}.open_verified_notebook", AsyncMock(return_value=page)), \
+                patch(f"{module}.check_runtime_connection", AsyncMock(return_value="connected")), \
+                patch(f"{module}.keepAlive", side_effect=action):
+            result = await self.execute(workflow.steps, {
+                "colab.start_runtime": start, "colab.runtime_keep_alive": keep_alive, "colab.stop_runtime": stop,
+            }, profiles=self.profiles[:1])
+        self.assertEqual(result.status, "success")
+        self.assertEqual(actions, list(range(180, 7380, 900)))
+        self.assertIs(result.results["one"]["stop"]["outputs"]["runtime_stopped"], True)
 
     async def test_failure_skips_remaining_steps_and_continues_next_profile(self):
         async def first(ctx):
@@ -173,19 +278,28 @@ class WorkflowRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.failed, 1)
         task.assert_awaited_once()
 
+    async def test_scheduler_can_disable_runner_attention_alerts(self):
+        task = AsyncMock(side_effect=NeedsAttention("MFA required"))
+        summary = await run_workflow(self.playwright, self.profiles[:1], "/brave",
+            Workflow("scheduled", (Step("one", "colab.start_runtime"),)), {"colab.start_runtime": task},
+            self.state, self.root / "artifacts", headless=True, retry_tasks=False, attention_notifications=False)
+        self.assertEqual(summary.failed, 1)
+        self.assertEqual(summary.results["one"]["one"]["error"], "MFA required")
+        self.notifier.assert_not_awaited()
+
     async def test_manual_attention_sends_one_profile_platform_description_alert(self):
         task = AsyncMock(side_effect=NeedsAttention("Runtime disconnected"))
         result = await self.execute(
-            [Step("open", "colab.open_notebook", retries=3, retry_safe=True)],
-            {"colab.open_notebook": task}, profiles=self.profiles[:1])
+            [Step("open", "colab.start_runtime", retries=3, retry_safe=True)],
+            {"colab.start_runtime": task}, profiles=self.profiles[:1])
         self.assertEqual(result.failed, 1)
         self.notifier.assert_awaited_once_with(self.profiles[0], "colab", "Runtime disconnected")
         self.assertIn("Runtime disconnected", self.details()["steps"][0]["error"])
 
     async def test_ordinary_failure_does_not_send_attention_alert(self):
         task = AsyncMock(side_effect=RuntimeError("Unexpected website error"))
-        await self.execute([Step("open", "colab.open_notebook")],
-                           {"colab.open_notebook": task}, profiles=self.profiles[:1])
+        await self.execute([Step("open", "colab.start_runtime")],
+                           {"colab.start_runtime": task}, profiles=self.profiles[:1])
         self.notifier.assert_not_awaited()
 
     async def test_retry_exhaustion_preserves_original_failure_when_evidence_fails(self):

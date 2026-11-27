@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
 from ..config import read_toml
-from ..models import TaskContext, TaskResult
+from ..models import TaskContext, TaskResult, task_result
 
 
 DEFAULT_URL = "https://1.1.1.1/cdn-cgi/trace"
@@ -529,12 +529,14 @@ async def _check(profile_name, manifest, *, timeout=15, url=DEFAULT_URL):
                                "latency_ms": latency, "ping_ms": ping_ms})
 
 
+@task_result
 async def vpnCheck(profile_name: str, *, profiles_dir="./profiles", timeout=15, url=DEFAULT_URL) -> TaskResult:
     """Check a named profile's actual tunnel and print HTTPS latency and optional ping."""
     name, manifest = _manifest(profile_name, profiles_dir)
     return await _check(name, manifest, timeout=timeout, url=url)
 
 
+@task_result
 async def run(ctx: TaskContext) -> TaskResult:
     """Workflow entry point, using the current profile's manifest."""
     if ctx.profile.manifest_path is None:

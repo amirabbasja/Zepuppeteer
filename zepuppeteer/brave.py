@@ -153,7 +153,7 @@ async def profile_network(profile: Profile, executable: str, *, platforms=None):
 def launch_options(executable: str, profile: Profile, headless: bool = False) -> dict:
     args = ["--no-first-run", "--hide-crash-restore-bubble"]
     if not headless:
-        args.append("--start-fullscreen")
+        args.append("--start-maximized")
     if profile.profile_directory:
         args.append(f"--profile-directory={profile.profile_directory}")
     options = {

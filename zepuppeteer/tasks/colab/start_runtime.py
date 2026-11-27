@@ -1,4 +1,4 @@
-"""Open a Colab notebook, verify its editor, and save a screenshot and metadata."""
+"""Verify a Colab notebook, connect its runtime, and start notebook execution."""
 
 import json
 import time
@@ -10,9 +10,13 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from ...config import read_toml
-from ...models import NeedsAttention, TaskContext, TaskResult
-from ...websites.colab import ColabSite, DEFAULT_NOTEBOOK_URL, validate_notebook_url
+from ...models import NeedsAttention, TaskContext, TaskResult, task_result
+from ...websites.colab import ColabSite
 from ...vpn import vpn_required
+
+
+RUNTIME_CONNECT_TIMEOUT_SECONDS = 10 * 60
+QUOTA_READ_TIMEOUT_SECONDS = 2 * 60
 
 
 async def check_login(page, expected_email: str, timeout=15) -> str:
@@ -302,25 +306,16 @@ async def keepAlive(page, task_number=None, *, random=False) -> int:
 
 def _parse_runtime_resources(text: str) -> dict:
     """
-    Parses compute units and the estimated runtime duration from resource text.
+    Parses the estimated runtime duration from Colab's resource text.
 
     Args:
         text (str): Visible text from Colab's runtime resources panel.
 
     Returns:
-        dict: name, remaining_quota in compute units, time_remaining in seconds,
+        dict: name, remaining_quota and time_remaining in seconds,
             end_timestamp in Unix seconds, and end_time as Tehran ISO 8601 text.
             Unavailable values are None. End times are estimates, not guarantees.
     """
-    quota_match = re.search(
-        r"\bYou\s+currently\s+have\s+(zero|no|\d[\d,]*(?:\.\d+)?)\s+compute\s+units?\s+available\b",
-        text, re.I,
-    )
-    quota = None
-    if quota_match:
-        amount = quota_match[1].lower()
-        quota = 0.0 if amount in {"zero", "no"} else float(amount.replace(",", ""))
-
     duration_match = re.search(
         r"\bthis\s+runtime\s+may\s+last(?:\s+up\s+to)?\s+"
         r"((?:\d+(?:\.\d+)?\s*(?:days?|hours?|minutes?|seconds?)\b[\s,]*(?:and\s+)?)+)",
@@ -342,26 +337,69 @@ def _parse_runtime_resources(text: str) -> dict:
         end_time = datetime.fromtimestamp(end_timestamp, timezone).isoformat(timespec="seconds")
     return {
         "name": "google_colab",
-        "remaining_quota": quota,
+        "remaining_quota": seconds,
         "time_remaining": seconds,
         "end_timestamp": end_timestamp,
         "end_time": end_time,
     }
 
 
-async def getRemainingQuota(page, timeout=15) -> dict:
+async def _read_runtime_resources(resource_text):
+    """Read visible resource text and detect pending updates in its panel."""
+    parts = []
+    loading = False
+    for element in await resource_text.all():
+        # Notebook source or saved output must not masquerade as resources.
+        if (await element.is_visible()
+                and not await element.evaluate("""element => {
+                    for (let node = element; node; node = node.getRootNode().host) {
+                        if (node.closest('.cell')) return true;
+                    }
+                    return false;
+                }""")):
+            loading |= await element.evaluate("""element => {
+                let scope = element.closest('p, [role="paragraph"]') || element.parentElement || element;
+                for (let node = element; node;
+                     node = node.parentElement || node.getRootNode().host) {
+                    if (node.getAttribute('aria-busy') === 'true') return true;
+                }
+                return [...scope.querySelectorAll(
+                    '[role="progressbar"]:not([aria-valuenow]), progress:not([value]), '
+                    + 'paper-spinner[active], paper-spinner-lite[active], paper-progress[indeterminate]'
+                )].some(node => node.getClientRects().length > 0
+                    && getComputedStyle(node).visibility !== 'hidden');
+            }""")
+            # The runtime duration may be split across sibling spans.
+            # Avoid widening the read to the notebook or the whole page.
+            parent_text = await element.evaluate("""element => {
+                const paragraph = element.closest('p, [role="paragraph"]');
+                if (paragraph) return paragraph.innerText;
+                const parent = element.parentElement;
+                if (!parent || parent.matches('body, html') ||
+                    parent.closest('.cell') || parent.querySelector('.cell')) return '';
+                return parent.innerText;
+            }""")
+            if parent_text:
+                parts.append(parent_text)
+            parts.append(await element.inner_text(timeout=1000))
+    text = "\n".join(parts)
+    return text, loading or bool(re.search(r"\b(?:loading|calculating|estimating)\b", text, re.I))
+
+
+async def getRemainingQuota(page, timeout=QUOTA_READ_TIMEOUT_SECONDS) -> dict:
     """
     Opens View resources using keepAlive task 2 and reads the runtime quota.
 
     Args:
         page (Page): The Playwright page containing the Colab notebook.
-        timeout (float): Seconds to wait for resource information after opening
-            the panel, in addition to task 2's two-second menu pause.
+        timeout (float): Seconds to wait for a numeric runtime duration after
+            opening the panel (default 120), in addition to keepAlive's pauses.
 
     Returns:
-        dict: name (google_colab), remaining_quota (compute units), time_remaining
-            (seconds), end_timestamp (Unix seconds), and end_time (Tehran ISO 8601).
-            Missing values are None. The runtime end is an estimate from Colab's
+        dict: name (google_colab), remaining_quota and time_remaining (seconds),
+            end_timestamp (Unix seconds), and end_time (Tehran ISO 8601).
+            Incomplete or loading readings raise NeedsAttention after the wait.
+            The runtime end is an estimate from Colab's
             "may last up to" duration, measured when the information is read.
     """
     if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
@@ -370,40 +408,19 @@ async def getRemainingQuota(page, timeout=15) -> dict:
     await keepAlive(page, task_number=2)
     deadline = time.monotonic() + timeout
     resource_text = page.get_by_text(re.compile(
-        r"You\s+currently\s+have\s+[\s\S]*?compute\s+units?\s+available|this\s+runtime\s+may\s+last", re.I,
+        r"this\s+runtime\s+may\s+last", re.I,
     ))
     while True:
-        parts = []
-        for element in await resource_text.all():
-            # Notebook source or saved output must not masquerade as resources.
-            if (await element.is_visible()
-                    and not await element.evaluate("""element => {
-                        for (let node = element; node; node = node.getRootNode().host) {
-                            if (node.closest('.cell')) return true;
-                        }
-                        return false;
-                    }""")):
-                # The amount or duration may be in sibling spans of the sentence.
-                # Avoid widening the read to the notebook or the whole page.
-                parent_text = await element.evaluate("""element => {
-                    const parent = element.parentElement;
-                    if (!parent || parent.matches('body, html') ||
-                        parent.closest('.cell') || parent.querySelector('.cell')) return '';
-                    return parent.innerText;
-                }""")
-                if parent_text:
-                    parts.append(parent_text)
-                parts.append(await element.inner_text(timeout=1000))
-        result = _parse_runtime_resources("\n".join(parts))
-        if result["remaining_quota"] is not None and result["time_remaining"] is not None:
+        text, loading = await _read_runtime_resources(resource_text)
+        result = _parse_runtime_resources(text)
+        if not loading and result["time_remaining"] is not None:
             return result
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            if result["remaining_quota"] is not None or result["time_remaining"] is not None:
-                return result
             raise NeedsAttention(
-                "Could not parse compute units or runtime duration from Colab's View resources panel. "
-                f"Page: {page.url}. Resource text: {' '.join(parts)[:2000]!r}"
+                "Could not verify runtime duration from Colab's View resources panel "
+                f"after waiting up to {timeout:g} seconds; values are still loading or unavailable. "
+                f"Page: {page.url}. Resource text: {text[:2000]!r}"
             )
         await asyncio.sleep(min(0.25, remaining))
 
@@ -424,20 +441,9 @@ def print_state(profileName, txt, verbose=True):
     if verbose:
         print(f"[{profileName}] {txt}", flush=True)
 
-async def run(ctx: TaskContext) -> TaskResult:
-    """
-    Opens the configured Colab notebook, checks its account and runtime, and
-    starts notebook execution when the runtime connection flow completes.
 
-    Args:
-        ctx (TaskContext): Browser, profile, parameters, and task output context.
-
-    Returns:
-        TaskResult: The task status and execution details on successful completion.
-    """
-    # For debugging
-    verbose = ctx.params.get("verbose", True)
-    
+def load_colab_settings(ctx: TaskContext) -> dict | None:
+    """Read current profile configuration; None means Colab is not configured."""
     # Check colab settings integrity
     settings = ctx.profile.settings.get("colab", {})
     if not isinstance(settings, dict):
@@ -447,10 +453,7 @@ async def run(ctx: TaskContext) -> TaskResult:
     profileData = read_toml(ctx.profile.manifest_path) if ctx.profile.manifest_path else {}
     colabData = profileData.get("profile", {}).get("platforms", {}).get("colab")
     if ctx.profile.manifest_path and not colabData and not settings and not ctx.params:
-        return TaskResult(
-            status="skipped",
-            message=f"Colab platform data not found in profile '{ctx.profile.name}'.",
-        )
+        return None
     if colabData is not None and not isinstance(colabData, dict):
         raise ValueError("Colab platform data must be a TOML table.")
     
@@ -458,28 +461,35 @@ async def run(ctx: TaskContext) -> TaskResult:
     expected_email = colabData.get("login_username")
     if colabData and (not isinstance(expected_email, str) or not expected_email.strip()):
         raise ValueError("Colab platform data requires email or login_username for the login check.")
+    return colabData
+
+
+async def open_verified_notebook(ctx: TaskContext, colabData: dict):
+    """Verify VPN routing, notebook access, account identity, and notebook name."""
+    verbose = ctx.params.get("verbose", True)
+    expected_email = colabData.get("login_username")
     notebook_url = colabData.get("notebook_url")
 
     # Verify the live tunnel used by this browser, rather than a temporary probe.
     if vpn_required(ctx.profile, platforms={"colab"}):
-        print_state(ctx.profile.name, "Checking VPN connectivity", verbose=verbose)
         route = getattr(ctx.browser, "_zepuppeteer_vpn_route", None)
         if route is None:
             raise NeedsAttention(
                 f"Profile '{ctx.profile.name}': VPN is required, but this browser was not launched through its VPN."
             )
         try:
-            await route.check_connection()
+            latency_ms = await route.check_connection()
         except (OSError, ValueError, RuntimeError) as error:
             raise NeedsAttention(
                 f"Profile '{ctx.profile.name}': VPN connectivity check failed: {error}"
             ) from error
+        print_state(ctx.profile.name, f"VPN connected | Ping {latency_ms:.2f} ms", verbose=verbose)
 
     # Check login status
     print_state(ctx.profile.name, "Checking login", verbose = verbose)
     page = await ctx.browser.new_page()
     try:
-        notebook = await ColabSite(page).open_notebook(notebook_url)
+        await ColabSite(page).open_notebook(notebook_url)
     except NeedsAttention as error:
         # A Google sign-in redirect can stop notebook loading before check_login.
         # The hostname identifies English and non-English login pages alike.
@@ -512,14 +522,29 @@ async def run(ctx: TaskContext) -> TaskResult:
             f"Profile '{ctx.profile.name}' does not specify a notebook_name in its Colab platform data."
         )
 
-    # Sleep briefly to allow the runtime toolbar to update its state before checking the connection.
+    return page
+
+
+@task_result
+async def run(ctx: TaskContext) -> TaskResult:
+    """Connect the configured runtime, check quota, and start the last code cell."""
+    verbose = ctx.params.get("verbose", True)
+    colabData = load_colab_settings(ctx)
+    if colabData is None:
+        return TaskResult(
+            status="skipped",
+            message=f"Colab platform data not found in profile '{ctx.profile.name}'.",
+        )
+    page = await open_verified_notebook(ctx, colabData)
+
+    # Allow the runtime toolbar to update its state before checking the connection.
     await asyncio.sleep(30)
     print_state(ctx.profile.name, "Getting the colab runtime status...", verbose = verbose)
     
     # Check that this notebook is connected to a Colab runtime.
     runtime_status = await check_runtime_connection(page)
-    if runtime_status == "disconnected":
-        if colabData.get("auto_connect", False):
+    if runtime_status in ("disconnected", "connecting"):
+        if runtime_status == "connecting" or colabData.get("auto_connect", False):
             # Connect to a hosted runtime if the notebook is not already connected.
             from playwright.async_api import TimeoutError as PlaywrightTimeoutError
             print_state(ctx.profile.name, "Attempting to start a runtime...", verbose = verbose)
@@ -544,13 +569,13 @@ async def run(ctx: TaskContext) -> TaskResult:
 
             print_state(ctx.profile.name, f"Waiting for the Colab runtime to connect... | Current status: {runtime_status}", verbose = verbose)
             
-            # One bounded five-minute connection wait; stop as soon as connected.
-            runtime_status = await check_runtime_connection(page, timeout=300)
+            # Wait up to ten minutes, returning as soon as the runtime connects.
+            runtime_status = await check_runtime_connection(page, timeout=RUNTIME_CONNECT_TIMEOUT_SECONDS)
             
             if runtime_status != "connected":
                 raise NeedsAttention(
                     f"Profile '{ctx.profile.name}': Colab runtime is {runtime_status} "
-                    "after waiting up to 300 seconds. Manual supervision is needed."
+                    f"after waiting up to {RUNTIME_CONNECT_TIMEOUT_SECONDS} seconds. Manual supervision is needed."
                 )
         else:
             raise NeedsAttention(
@@ -558,44 +583,30 @@ async def run(ctx: TaskContext) -> TaskResult:
                 "Set auto_connect = true in the profile.toml to automatically connect."
             )
         
-        # No need to run the keepAlive function here, since we just started the runtime
-    elif runtime_status == "connecting":
-        # The runtime is already up. Wait for it to load and start the keepAlive function
-        # Sometimes, google colab is stuck in "connecting" state while the runtime is already
-        # up and connected. We can infer this by the last cell's output change.
-        outputBefore = await get_last_cell_output(page)
-        for i in range(60):
-            outputAfter = await get_last_cell_output(page)
-            if outputBefore != outputAfter:
-                runtime_status = "connected"
-                print_state(ctx.profile.name, f"Runtime connected", verbose = verbose)
-                break
-            await asyncio.sleep(1)
-            
-            if i == 59:
-                raise NeedsAttention(
-                    f"Profile '{ctx.profile.name}': Colab runtime is stuck at {runtime_status}"
-                    "without any output change. Manual supervision is needed."
-                )
-        
-        print_state(ctx.profile.name, f"Colab runtime is already connected.", verbose = verbose)
-        print_state(ctx.profile.name, f"Starting the keepAlive tasks...", verbose = verbose)
-        
-        await keepAlive(page, task_number = 5)
-        print()
-        exit()
-        pass
-    else:
+    elif runtime_status != "connected":
         raise NeedsAttention(
             f"Profile '{ctx.profile.name}': Unknown colab runtime status: {runtime_status}"
         )
     print_state(ctx.profile.name, f"Colab runtime is connected.", verbose = verbose)
 
-    # click the "run all" button and wait for the main job to start
+    print_state(ctx.profile.name, "Checking remaining Colab runtime quota...", verbose=verbose)
+    quota = await getRemainingQuota(page)
+    if quota["time_remaining"] is None:
+        raise NeedsAttention(f"Profile '{ctx.profile.name}': Colab runtime duration is unavailable.")
+    if quota["time_remaining"] <= 0:
+        raise NeedsAttention(
+            f"Profile '{ctx.profile.name}': no remaining Colab runtime quota "
+            f"(runtime seconds: {quota['time_remaining']})."
+        )
+
+    print_state(ctx.profile.name,
+                f"Runtime quota verified ({quota['time_remaining']:g} seconds remaining); starting notebook execution...",
+                verbose=verbose)
+    # Click Run all and wait for the training cell, ignoring trailing #cleanup.
     last_cell_id = await ColabSite(page).run_all_and_wait_for_last_cell(
         timeout_seconds=colabData.get("job_start_timeout_seconds", 300),
     )
-    print_state(ctx.profile.name, f"Last code cell {last_cell_id} has started executing.", verbose = verbose)
+    print_state(ctx.profile.name, f"Training cell {last_cell_id} has started executing.", verbose=verbose)
     
     # On failure the page stays open for runner screenshots and trace collection.
     await page.close()

@@ -90,6 +90,7 @@ separately when needed:
 | Location | What to do on the server |
 | --- | --- |
 | `profiles/<id>/profile.toml` | Copy each account's configuration, including its Brave display name, Google login username, notebook URL, and notebook name. |
+| `schedules/` | Copy the JSON schedules separately; these local configurations are ignored by Git. |
 | `.env` | Recreate the Telegram bot token and destination chat, or set environment variables instead. Keep the real credentials out of Git. |
 | `~/.config/BraveSoftware/Brave-Browser/` | Recreate the named profiles on the server, or transfer browser data separately as described below. This directory is outside the repo. |
 | `profiles/<id>/src/` | Transfer only when using managed local browser data instead of `brave_browser_displayName`. |
@@ -184,7 +185,8 @@ A headless browser still needs access to the account's keyring/D-Bus session
 when saved credentials depend on it. A cron or service process does not
 automatically inherit the desktop session's environment. Configure the intended
 user, home directory, repository working directory, environment, and writable
-paths explicitly when adding a service. Scheduling is not built into this repo.
+paths explicitly when adding a service. Use the `schedule` command below for
+unattended scheduling; keep it running in that service or a terminal session.
 
 ### 6. Configure Colab and Telegram, then verify the migration
 
@@ -208,8 +210,9 @@ login/runtime selectors expect English account/connection labels. A connected
 Colab runtime is remote service state, not a local Brave preference that can be
 copied. The task checks the selected account, notebook name, and runtime
 connection. With `auto_connect = true`, it opens Additional connection options,
-selects Connect to a hosted runtime, and waits up to 300 seconds for a connection.
-An already connecting runtime is given time to finish without another request.
+selects Connect to a hosted runtime, and waits up to 600 seconds (10 minutes) for
+a connection. An already connecting runtime is given time to finish without
+another request.
 Once connected, it clicks Run all and waits for the last code cell to start
 executing. Resolve `NeedsAttention` in the server's interactive session and
 retry as needed.
@@ -302,11 +305,16 @@ config/
   groups.toml                  # Named profile selections
   workflows/
     demo.toml                  # Runnable two-step workflow
-    colab.toml                 # Open and inspect Google Colab notebooks
+    colab.toml                 # Connect a Google Colab runtime and start execution
+    colab_runtime_keep_alive.toml # Perform one action on an existing Colab runtime
+    colab_stop_runtime.toml    # Disconnect and delete the configured Colab runtime
+    colab_session.toml         # Start, keep alive for two hours, then stop Colab
     kaggle.toml                # Open and inspect Kaggle notebook editors
 examples/
   profile.toml                 # Optional profile metadata template
   demo_task.py                 # Original single-file task example
+  schedule.json                # JSON schemes and per-profile schedule overrides
+  colab_session_schedule.json   # Schedule a complete two-hour Colab session
 zepuppeteer/
   __main__.py                  # python -m zepuppeteer entry point
   cli.py                       # Commands, validation, environment setup
@@ -314,6 +322,8 @@ zepuppeteer/
   models.py                    # Profile, Workflow, Step, TaskContext, TaskResult
   profiles.py                  # Browser data discovery and profile selection
   workflows.py                 # Workflow schema and task module resolution
+  schedule_config.py           # JSON schedule validation and timezone-aware recurrence
+  scheduler.py                 # Persistent due times and sequential scheduled execution
   brave.py                     # Brave lookup, installation, launch options, init script
   runner.py                    # Workflow and legacy task execution
   notifications.py             # Telegram alerts for NeedsAttention failures
@@ -328,12 +338,15 @@ zepuppeteer/
       fill_form.py             # Submit a form; save and return a report
       verify_result.py         # Consume and verify the preceding task's report
     colab/
-      open_notebook.py         # Open a notebook; save screenshot and metadata
+      start_runtime.py         # Verify the notebook, connect its runtime, and Run all
+      runtime_keep_alive.py    # Perform one keep-alive action on an active runtime
+      stop_runtime.py          # Stop the runtime and verify disconnection
     kaggle/
       open_notebook.py         # Verify a notebook's account, name, and session
 scripts/                       # Profile transfer and password utility entry points
 src/utils.py                   # Existing AES-GCM password helpers used by scripts
 profiles/                      # Local account metadata and Brave data; ignored by Git
+schedules/                     # Local JSON schedules; ignored by Git
 data/                          # Local SQLite history; ignored by Git
 artifacts/                     # Local task output and evidence; ignored by Git
 .env                           # Local Telegram credentials; ignored by Git
@@ -342,7 +355,7 @@ pyproject.toml                 # Package, Python version, dependencies, console 
 uv.lock                        # Resolved dependency versions
 ```
 
-`profiles/`, `data/`, and `artifacts/` are runtime directories, created as needed.
+`profiles/`, `schedules/`, `data/`, and `artifacts/` contain local runtime data.
 Create profile metadata explicitly with `createProfile` or by copying the example
 TOML; installing the project leaves existing profile metadata untouched.
 Configuration files and examples live in this checkout; when running from another
@@ -579,10 +592,323 @@ outcome before repeating the action. The runner cannot infer whether a website
 committed an operation before a connection failed. A timeout cancels the task's
 Python coroutine; it cannot undo an action already accepted by a website.
 
+## Scheduler configuration
+
+Give the scheduler a **JSON file** containing named `schemes` and `profiles`
+that select those schemes. Keep local files in `schedules/`, which is ignored by
+Git. A versioned template is available at `examples/schedule.json`.
+
+### Writing the schedule JSON file
+
+Start by copying the template:
+
+```bash
+mkdir -p schedules
+cp examples/schedule.json schedules/schedule.json
+```
+
+Edit `schedules/schedule.json` using standard JSON: double-quote keys and strings,
+use lowercase `true` and `false`, and omit comments and trailing commas.
+
+1. Set `timezone` for daily and weekly clock times, or omit it to use `UTC`.
+2. Under `schemes`, choose a name such as `standard` and add its `tasks` object.
+   Each task entry needs a recurrence `type` and the matching timing fields.
+3. Choose what each entry runs: use a task module as its key, give a custom key
+   an explicit `task` value, or set `workflow` to a workflow name or TOML path.
+4. Under `profiles`, assign each account to a scheme. Use existing directory IDs
+   from `python -m zepuppeteer profiles --names`, such as `acc-5`; these IDs can
+   differ from Brave display names. Remove example assignments you do not need.
+5. Add `overrides` inside a profile assignment for changes that apply only to
+   that account. Each override key must match a task key in its assigned scheme.
+
+| JSON field | What to write |
+| --- | --- |
+| `timezone` | Optional IANA timezone name, such as `UTC` or `Asia/Tehran`. |
+| `schemes.NAME.tasks` | Required, nonempty object of named task entries shared by assigned profiles. |
+| `schemes.NAME.timezone` | Optional timezone that replaces the top-level timezone for this scheme. |
+| `profiles.PROFILE.scheme` | Required name of an existing scheme for this profile directory ID. |
+| `profiles.PROFILE.overrides.TASK_ID` | Optional replacement fields for one task on this profile. |
+| `profiles.PROFILE.enabled` | Optional boolean; `false` disables this profile assignment. Defaults to `true`. |
+| `schemes.NAME.tasks.TASK_ID.enabled` | Optional boolean; `false` disables the task for every assigned profile unless overridden. Defaults to `true`. |
+| `telegram_updates` | Optional notification flags, described below. |
+
+For example, this complete file defines two reusable schemes and assigns three
+existing profiles to them:
+
+```json
+{
+    "timezone": "UTC",
+    "telegram_updates": {
+        "task_errors": true,
+        "task_start": false,
+        "Task_finish": false
+    },
+    "schemes": {
+        "standard": {
+            "tasks": {
+                "colab.start_runtime": {
+                    "type": "daily",
+                    "at": "09:00",
+                    "timeout_seconds": 1200
+                },
+                "kaggle.open_notebook": {
+                    "type": "interval",
+                    "every_minutes": 360,
+                    "tolerance_minutes": [-30, 30]
+                },
+                "weekly_kaggle": {
+                    "workflow": "kaggle",
+                    "type": "weekly",
+                    "days": ["monday"],
+                    "at": "12:00"
+                }
+            }
+        },
+        "light": {
+            "timezone": "Europe/London",
+            "tasks": {
+                "colab.start_runtime": {
+                    "type": "interval",
+                    "every_hours": 24,
+                    "timeout_seconds": 1200
+                }
+            }
+        }
+    },
+    "profiles": {
+        "account-1": {"scheme": "standard"},
+        "account-2": {
+            "scheme": "standard",
+            "overrides": {
+                "colab.start_runtime": {"at": "18:00"},
+                "kaggle.open_notebook": {"enabled": false}
+            }
+        },
+        "account-3": {"scheme": "light"}
+    }
+}
+```
+
+Account 1 follows `standard`. Account 2 uses the same scheme, changes Colab's
+time to 18:00, and disables Kaggle. Account 3 uses `light`. Profiles without an
+assignment are ignored; profiles disabled in `profile.toml` are excluded. Set
+`"enabled": false` on a profile assignment to disable its schedule independently.
+
+The top-level `telegram_updates` object controls Telegram messages for scheduled
+task entries, using the existing `.env` or environment bot credentials:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `task_errors` | `true` | Send the error text when a task fails and is suspended. |
+| `task_start` | `false` | Send a message immediately before a due task runs. |
+| `Task_finish` | `false` | Send a message after completion, including its success flag and any error. |
+
+These exact key names are case-sensitive, including the capital `T` in
+`Task_finish`. Values must be JSON booleans. The object and individual keys may
+be omitted to use their defaults. Set all three to `false` to disable scheduler
+Telegram messages, including `NeedsAttention` alerts. A workflow scheduled as one
+entry produces one set of messages for that entry. With both `task_errors` and
+`Task_finish` enabled, a failed attempt sends an error message and a finish
+message. Suspended tasks do not send more messages on later scans. Cancellation
+does not send finish/error messages. Dry runs never send Telegram messages, and
+delivery failures do not change task results or suspension behavior. Restart the
+scheduler after editing these settings; notification-only changes preserve due
+times. Normal `run` commands retain their existing attention alerts.
+
+### Viewing the scheduler from Telegram
+
+The continuous `schedule` command also listens for read-only bot commands when
+`telegram_bot_token` and a **numeric** `telegram_chat_id` are configured in `.env`
+or their environment variables. Start the scheduler, open your bot in Telegram,
+and send `/help` (or `/start`):
+
+| Telegram command | One-line explanation |
+| --- | --- |
+| `/schedules` | List the active profiles, scheme assignments, and task timing/tolerance settings. |
+| `/history` | Show the last ten completed scheduler attempts with start/finish times, results, and errors. |
+| `/upcoming` | Show each task's next saved due time, in due-time order, with running and suspended tasks identified. |
+| `/status` | Show which configured tasks are running, waiting, due, or suspended. |
+| `/help`, `/start` | Show the available bot commands. |
+| `/schedules PROFILE` | List schedules only for one profile directory name; profile names containing spaces are supported. |
+| `/history PROFILE` | Show recent scheduler attempts only for that profile. |
+| `/upcoming PROFILE` | Show upcoming tasks only for that profile. |
+| `/status PROFILE` | Show the current task status only for that profile. |
+
+The listener responds only in the configured chat. It exposes schedule identities,
+timings, statuses, and errors; task parameters, profile settings, and credentials
+are omitted. These commands work independently of the `telegram_updates` push
+notification flags, so turning all three flags off still allows requested
+status replies. Commands do not run tasks, edit schedules, or clear suspensions.
+The listener remains responsive while browser tasks execute and retries temporary
+Telegram failures without stopping the scheduler. Long replies are split into
+multiple messages so schedule entries are retained.
+
+The scheduler must stay running for the bot to answer. Dry runs and `--once`
+do not start a command listener. Use one scheduler command listener per bot token;
+the listener uses Telegram's [getUpdates API](https://core.telegram.org/bots/api#getupdates),
+which cannot be used while a webhook is configured for that bot. Webhooks are
+not removed automatically. Incoming update offsets persist in SQLite to avoid
+replaying handled commands after a restart.
+
+Scheduler attempt history is saved in `data/runs.sqlite` alongside workflow
+history, including failures before a browser or workflow could start. This new
+history starts when this feature is installed; older workflow history remains
+available through the CLI `history` command. Bot queries cover only the active
+configuration and selected profiles. `/upcoming` shows the next occurrence per
+task, rather than predicting later interval times that depend on future task
+completion and sampled tolerance. A running task's next due time is provisional
+until it finishes; suspended tasks have no eligible run until scheduler restart.
+
+### Task timing and overrides
+
+Each task needs one of these timing definitions:
+
+| Timing fields | Meaning |
+| --- | --- |
+| `"type": "daily", "at": "09:00"` | Run once per local date at 09:00 in the scheme's timezone. |
+| `"type": "weekly", "days": ["monday", "friday"], "at": "12:00"` | Run at noon on each listed weekday. Use full weekday names. |
+| `"type": "interval", "every_hours": 6` | Run immediately on first activation, then six hours after each completed attempt. Fractional hours are accepted. |
+| `"type": "interval", "every_hours": 6, "tolerance_hours": [-0.5, 0.5]` | Randomize the wait after each attempt between 5.5 and 6.5 hours. |
+| `"type": "interval", "every_minutes": 30` | Run immediately on first activation, then 30 minutes after each completed attempt. Fractional minutes are accepted. |
+| `"type": "interval", "every_minutes": 30, "tolerance_minutes": [-5, 5]` | Randomize the wait after each attempt between 25 and 35 minutes. |
+
+Choose exactly one interval field: `every_hours` or `every_minutes`. Optionally
+add one tolerance field: `tolerance_hours` or `tolerance_minutes`. Give it two
+signed offsets, `[minimum, maximum]`, in the named unit. You can mix units: an
+interval of `"every_hours": 6` with `"tolerance_minutes": [-30, 30]` waits between
+5.5 and 6.5 hours. The scheduler samples uniformly within the range once per
+attempt, then measures the chosen wait from that attempt's completion. The first
+activation still runs immediately. The chosen wait is persisted, so restarts and
+dry-run previews do not choose a new time. Polling and earlier tasks can delay
+execution beyond the chosen due time.
+
+Omit tolerance or use `[0, 0]` for a fixed interval. Profile overrides can replace
+the interval unit or tolerance unit: setting `every_minutes` replaces inherited
+`every_hours`, and setting `tolerance_minutes` replaces inherited
+`tolerance_hours` (and vice versa). Setting `[0, 0]` disables inherited tolerance.
+Both bounds must be finite numbers in ascending order, and the shortest possible
+wait, after converting the units and adding the minimum offset, must remain
+positive. Daily and weekly tasks reject interval and tolerance fields.
+
+`timezone` defaults to `UTC`. A scheme can override the top-level value with an
+IANA name such as `Asia/Tehran` or `Europe/London`. Clock times use 24-hour
+`HH:MM` format. Daily/weekly times follow local daylight-saving changes: a
+repeated time runs at its first occurrence, and a nonexistent time moves forward
+by the clock-change gap. Intervals measure elapsed time independently of local
+clock changes.
+
+A task key normally names an existing module under `zepuppeteer.tasks`, such as
+`colab.start_runtime`. To use your own schedule ID, add a `task` field:
+
+```json
+{
+    "morning_colab": {
+        "task": "colab.start_runtime",
+        "type": "daily",
+        "at": "09:00",
+        "timeout_seconds": 1200,
+        "params": {"verbose": true}
+    }
+}
+```
+
+Place that entry inside a scheme's `tasks` object. Direct tasks accept `params`,
+`timeout_seconds` (default 120), `retries` (default 0), `retry_safe` (default
+false), and `retry_delay_seconds` (default 1), with the same validation as workflow
+steps. Retries require `"retry_safe": true`. Use `"workflow": "kaggle"` or a TOML
+path to schedule a complete ordered workflow instead; its parameters, timeouts,
+and retries belong in that workflow TOML. A task entry must choose either a
+direct task or a workflow. Schedule a whole workflow when steps pass outputs to
+one another; independently scheduled tasks do not share step outputs.
+
+Overrides replace individual fields on an existing task. A `params` override
+replaces the entire parameters object. When changing `type`, provide all timing
+fields for the new type; inherited fields for the old type are removed. Unknown
+fields, profiles, schemes, task overrides, duplicate JSON keys, invalid times,
+and invalid enabled task modules fail validation before any browser launches.
+
+### Validating and running a schedule
+
+Preview the resolved configuration and next due times first:
+
+```bash
+python -m zepuppeteer schedule --dry-run
+python -m zepuppeteer schedule --headless --no-install
+```
+
+The default file is `./schedules/schedule.json`. Pass `--schedule PATH` to select
+another JSON file, and `--config-dir PATH` to select the directory containing
+named workflow TOMLs and groups. Paths are relative to the working directory.
+Profile selection also supports `--group`, repeated `--profile`, and repeated
+`--tag`. By default the scheduler scans every 30 seconds; change this with
+`--poll-seconds`. Keep the process running for continuous scheduling, and restart
+it after editing the JSON or workflow files. Ctrl+C stops it and closes the active
+browser. For one scan of currently due work, then exit:
+
+```bash
+python -m zepuppeteer schedule --schedule ./schedules/schedule.json --once --headless --no-install
+python -m zepuppeteer history
+```
+
+Tasks run sequentially across all selected profiles and use the existing browser,
+VPN, artifact, and workflow-history handling. One task's failure is recorded and
+does not prevent other tasks or profiles from running. Every completed task
+returns a dictionary with `success` (a boolean) and `error` (an empty string on
+success, otherwise the error description). A `NeedsAttention` failure includes
+its exact message. Results appear in the workflow summary's `results` object,
+per-step execution history, and the scheduler's JSON result output.
+
+**Any failed task is suspended for that profile until the scheduler restarts.**
+The scheduler makes no immediate retry, even if the task/workflow config enables
+`retries`. Later intervals cannot rerun it. Another schedule entry or workflow
+containing the same failed task module is also suspended for that profile.
+Independent tasks on that profile and the same task on other profiles continue.
+Restarting the scheduler clears suspension and restores eligibility at the saved
+next due time, or once immediately if overdue. `--once` starts a new scheduler
+session each invocation and exits unsuccessfully if any due task fails.
+Dry-run output includes `suspended` and the last error/status without clearing
+suspensions. Cancelling a run does not suspend tasks.
+
+Due times, last attempts, last successful completions, and results persist in
+`data/runs.sqlite` (override with `--state-db`), keyed by the absolute configuration
+file path, profile ID, and task ID. Keep the same paths and database to preserve
+timers across restarts. On restart, overdue work runs
+once rather than replaying every missed occurrence. On first activation, a
+daily/weekly task runs once if today's scheduled time has passed; otherwise it
+waits for the next matching time. A changed task definition resets its due time
+using these first-activation rules and discards the old workflow checkpoint.
+
+Before browser work begins, the scheduler commits a workflow ID and the chosen
+next interval to SQLite. Each completed step and its outputs are also committed.
+After power loss, forced termination, Ctrl+C, or SIGTERM, restarting the same
+schedule command with the same database resumes unfinished work before other due
+jobs. Completed steps are skipped, saved outputs remain available to later steps,
+and the active step starts again in a new browser. The same workflow history and
+artifact directory are retained, with a new attempt directory for the resumed
+step. If the workflow finished just before shutdown, its saved result is reused.
+`--dry-run` marks unfinished jobs with `"resuming": true` and `"due": true`.
+
+Progress is saved between steps, not inside a task: an interrupted step can repeat
+website actions that happened before its result was saved. For example, an
+interrupted keep-alive window starts its full duration again. Successful
+completion sets interval timing from the completion time, reusing the originally
+chosen interval and tolerance after a restart. Failed attempts retain their
+chosen next due time but remain suspended until restart; failed workflows do not
+resume their steps automatically.
+
+On Linux, an exclusive lock prevents multiple schedulers using the same state
+database. Use the same database for schedules sharing browser data, and continue
+to avoid overlapping manual/workflow processes against that data. The scheduler
+runs while its process is alive; use a background service configured to start at
+boot when it must restart automatically after a machine reboot. Keep the repository,
+profile data, and state database on persistent storage. `--dry-run` reads state
+without creating directories,
+changing due times, writing history, installing Brave, or opening browsers.
+
 ## Google Colab task
 
-`colab.open_notebook` is the first real-website task. Its implementation is
-`zepuppeteer/tasks/colab/open_notebook.py`, with website navigation in
+`colab.start_runtime` starts notebook execution. Its implementation is
+`zepuppeteer/tasks/colab/start_runtime.py`, with website navigation in
 `zepuppeteer/websites/colab.py` and a ready-to-use workflow at
 `config/workflows/colab.toml`.
 
@@ -590,13 +916,23 @@ For each selected profile it opens a notebook in a new tab, waits for the editor
 and title, verifies the Google account and configured notebook name, and checks
 that the notebook is connected to a runtime. With `auto_connect = true`, a
 disconnected notebook uses Additional connection options → Connect to a hosted
-runtime and waits up to 300 seconds for connected indicators. If a connection is
-already in progress, it waits without submitting another request. With
+runtime and waits up to 600 seconds (10 minutes) for connected indicators. If a
+connection is already in progress, it waits without submitting another request. With
 `auto_connect = false` (the default), a missing connection requires attention.
 
-After connection, the task clicks Run all once and waits for the last **code**
-cell's running indicator, including when the runtime was already connected.
-An earlier running cell, a queued final cell, and saved output are not accepted
+After connection, the task opens View resources and waits up to 120 seconds
+(2 minutes) for the duration in "At your current usage level, this runtime may
+last up to 4 hours 10 minutes." This example yields 15,000 seconds of remaining
+runtime. Both `remaining_quota` and `time_remaining` report seconds; compute-unit
+balances do not affect this check. Loading indicators, calculating text, and
+missing durations are retried. If the duration remains unavailable, the task
+reports an unverified quota. A confirmed duration of zero stops notebook execution.
+
+The task logs the verified runtime duration, clicks Run all once, and waits for
+the last **code** cell whose first line is not `#cleanup` to show a running
+indicator, including when the runtime was already connected. Trailing cleanup
+cells stay queued behind training and are excluded from this startup check.
+An earlier running setup cell, a queued training cell, and saved output are not accepted
 as proof that the main job started. Existing running or queued cells cause
 `NeedsAttention` before clicking, so a previous job is not restarted accidentally.
 `job_start_timeout_seconds` controls this wait and defaults to 300 seconds.
@@ -604,9 +940,13 @@ as proof that the main job started. Existing running or queued cells cause
 The task then closes its tab; the runner closes the profile when its workflow
 finishes. It confirms job startup, not completion, and does not maintain a browser
 connection or guarantee the job continues after closure. The included Colab
-workflow allows 900 seconds per attempt to accommodate navigation, verification,
+workflow allows 1,200 seconds per attempt to accommodate navigation, verification,
 runtime startup, and earlier cells reaching the final job. Increase the workflow
 timeout as well if increasing the job-start wait beyond that budget.
+
+All three Colab tasks (`start_runtime`, `runtime_keep_alive`, and `stop_runtime`)
+automatically choose Leave/Yes when the browser asks to leave a notebook with
+unfinished work.
 
 ```bash
 python -m zepuppeteer run --workflow colab --dry-run
@@ -652,8 +992,8 @@ notebook title. Login and runtime checks use English UI labels; website UI
 changes or a different language may require updating the selectors. The login
 and initial runtime checks each wait up to 15 seconds; after requesting or
 observing an in-progress connection with `auto_connect`, the runtime wait is up
-to 300 seconds. If the last code cell never starts, the job-start wait also
-raises `NeedsAttention`; inspect earlier cells for errors or input requests.
+to 600 seconds (10 minutes). If the last code cell never starts, the job-start
+wait also raises `NeedsAttention`; inspect earlier cells for errors or input requests.
 Blocking consent/quota dialogs or other manual prerequisites require attention;
 the task does not automatically accept them.
 
@@ -662,6 +1002,156 @@ and `last_cell_id`. It does not produce a success screenshot or `notebook.json`.
 The runner still collects screenshots, error details, and traces on failure.
 Success verifies the account, notebook name, runtime connection, and that the
 last code cell started executing; it does not verify the job's eventual result.
+
+### Keeping an existing Colab runtime active
+
+`colab.runtime_keep_alive` opens the same configured notebook and verifies its
+VPN, Google account, notebook name, and existing runtime connection. By default,
+it performs one of the five actions in `keepAlive`, then closes its tab. It does not
+connect a disconnected runtime or click Run all, even when `auto_connect = true`.
+If the toolbar is stuck at Connecting, connected indicators or changing live
+output can verify that the existing runtime is active; unchanged saved output
+does not count. An unverified or disconnected runtime returns a failure requiring
+attention, with its tab retained for runner evidence.
+
+```bash
+python -m zepuppeteer run --workflow colab_runtime_keep_alive --profile acc-5
+```
+
+The workflow at `config/workflows/colab_runtime_keep_alive.toml` chooses one action
+at random by default. Set `task_number` in its step parameters to select one:
+
+```toml
+[steps.params]
+task_number = 1
+```
+
+| `task_number` | Action |
+| --- | --- |
+| `1` | Save the notebook through File → Save. |
+| `2` | Open View resources from Additional connection options. |
+| `3` | Insert a code cell, then delete that new cell. |
+| `4` | Insert a cell, type a status message, delete the cell without executing it, and save. |
+| `5` | Update the first code cell below its `# Status update` marker with a timestamped status comment, then save. |
+
+The result reports `kept_alive`, `runtime_status`, and the performed `task_number`.
+For independent repeated invocations, add `colab.runtime_keep_alive` to a schedule.
+For a fixed window within an ordered workflow, set these step parameters:
+
+```toml
+[steps.params]
+duration_minutes = 120
+every_minutes = 15
+task_number = 1
+```
+
+Timed mode keeps the notebook tab open, checks its connection before each action,
+and performs an action immediately and then every 15 minutes for two hours.
+The window starts when this step begins; action time counts toward the window
+and does not shift the next interval. The final wait ends at the window deadline;
+an action already in progress finishes before the step returns. Both timing
+values must be finite positive numbers. `every_minutes` defaults to 15 and
+requires `duration_minutes`. Without `task_number`, each action is chosen at
+random. Timed results also report `actions_performed` and `duration_minutes`.
+Set the step's `timeout_seconds` above the window length; the default 120-second
+step timeout is too short for a two-hour window.
+
+### Scheduling start, keep alive, then stop
+
+Use the workflow at `config/workflows/colab_session.toml` to run
+`colab.start_runtime`, keep the notebook active for two hours with a Save action
+every 15 minutes, then run `colab.stop_runtime`. Startup time is outside the
+two-hour window. The final step interrupts execution, completes `#cleanup`,
+and confirms runtime deletion. Change the duration, interval, or action in the
+workflow's keep-alive step parameters.
+
+Schedule this workflow as **one entry** inside your scheme's `tasks` object:
+
+```json
+{
+    "two_hour_colab": {
+        "workflow": "colab_session",
+        "type": "daily",
+        "at": "09:00"
+    }
+}
+```
+
+Replace the scheme's independent `colab.start_runtime` entry with this entry,
+keeping your preferred start time and existing profile assignments. The scheme's
+timezone applies to `at`; the two-hour window uses elapsed time. A complete
+example assigning `acc-5` is in `examples/colab_session_schedule.json`.
+Workflow timing and parameters belong in the TOML, so omit direct-task fields
+such as `timeout_seconds` and `params` from this JSON entry.
+
+```bash
+python -m zepuppeteer schedule --schedule examples/colab_session_schedule.json --dry-run
+python -m zepuppeteer run --workflow colab_session --profile acc-5 --no-trace
+```
+
+Keep the scheduler running for the whole session. It runs jobs sequentially, so
+other scheduled jobs wait for this workflow to finish. A failed step stops later
+steps. After scheduler shutdown, restarting the scheduler skips completed steps
+and restarts the interrupted step; a partially completed keep-alive window starts
+its full duration again. Manual `run` commands start a new workflow each time.
+The workflow keeps one profile
+browser and its VPN open throughout the session. `--no-trace` avoids recording
+the whole two-hour browser session; failure screenshots are still collected.
+
+### Stopping a Colab runtime
+
+`colab.stop_runtime` verifies the configured notebook, Google account, and VPN,
+then performs these steps in order:
+
+1. Select Runtime → Interrupt execution when cells are running or queued, and
+   wait until every code cell has stopped.
+2. Find exactly one **code cell whose first line is `#cleanup`**, run that cell
+   once, and wait for its execution to finish.
+3. Select Runtime → Disconnect and delete runtime, confirm its shutdown dialog
+   when present, and verify that the runtime disconnects.
+
+For this task, `connecting` is treated as `connected` because Colab can leave
+the toolbar stuck at Connecting while code still runs. Interruption and cleanup
+must still complete, and the final shutdown must report `disconnected`.
+
+Put your notebook's cleanup code below the marker, for example:
+
+```python
+#cleanup
+print("Cleanup finished")
+```
+
+The marker must be on the first line, with the exact spelling `#cleanup`;
+surrounding whitespace is allowed. A marker in a later line, markdown, or saved
+output does not identify a cleanup cell. Duplicate matching code cells require
+attention. Completion must come from this invocation: saved output or a cancelled
+queue entry does not prove that cleanup ran. Missing cells, failed interruption,
+cleanup errors, execution timeouts, or lost runtime connections stop the task
+before it requests runtime deletion, preserving the tab for runner evidence.
+
+The final deletion discards the runtime's in-memory state and temporary files;
+save any needed results in your cleanup code. See the
+[Colab runtime documentation](https://research.google.com/colaboratory/faq.html?hl=en).
+
+```bash
+python -m zepuppeteer run --workflow colab_stop_runtime --profile acc-5
+```
+
+The workflow at `config/workflows/colab_stop_runtime.toml` allows 900 seconds for
+the complete task. Set these optional step parameters to adjust individual waits:
+
+| Parameter | Default | Waits for |
+| --- | --- | --- |
+| `interrupt_timeout_seconds` | `60` | All running and queued code cells to stop. |
+| `cleanup_timeout_seconds` | `300` | The `#cleanup` cell to execute and finish. |
+| `stop_timeout_seconds` | `60` | The runtime to disconnect after the shutdown request. |
+
+Increase the workflow's `timeout_seconds` as needed when increasing these waits.
+Successful results include `cleanup_completed=true`, `cleanup_cell_id`,
+`runtime_status="disconnected"`, and `runtime_stopped=true`. A runtime that is
+already disconnected is skipped with `cleanup_completed=false` and
+`runtime_stopped=false`; the task does not start a runtime to run cleanup.
+Unverified shutdowns or blocking dialogs return a failure and retain the tab.
 
 ## Kaggle task
 
@@ -726,11 +1216,18 @@ and `createProfile` launches enable routing when any platform requires it.
 The setting applies to the entire Brave session and all its tabs, not only the
 platform's notebook tab. Set up the VPN credentials under `[profile.vpn]` as below.
 
+All Colab tasks (`start_runtime`, `runtime_keep_alive`, and `stop_runtime`) verify
+the browser's live VPN before opening the notebook when `use_vpn = true`. A
+missing or failed VPN stops the task before navigation. A successful check prints
+`[acc-5] VPN connected | Ping 12.50 ms`; the displayed value measures an HTTPS
+probe through that browser's tunnel, so it also works with V2Ray without ICMP.
+
 VPN-enabled browsers run as your normal user inside their own Linux network
-namespace. WireGuard is the only external interface in its namespace; IPv4 and
-IPv6 destinations outside its configured routes are unreachable. DNS uses the
-WireGuard configuration's numeric DNS servers, with a public resolver fallback
-when none is specified. V2Ray uses a private bridge to Xray from a namespace
+namespace. The launcher verifies the browser is in the intended kernel network
+namespace before starting Brave. WireGuard is the only external interface in
+its namespace; IPv4 and IPv6 destinations outside its configured routes are
+unreachable. DNS uses the WireGuard configuration's numeric DNS servers, with a
+public resolver fallback when none is specified. V2Ray uses a private bridge to Xray from a namespace
 containing only loopback. Direct connections, proxy bypasses, QUIC, and WebRTC
 cannot create an external route outside the configured VPN. A failed tunnel
 leaves the browser disconnected.
@@ -836,11 +1333,12 @@ failure policy and browser launching in the runner.
 Every workflow task exposes this contract:
 
 ```python
-from zepuppeteer.models import NeedsAttention, TaskContext, TaskResult
+from zepuppeteer.models import NeedsAttention, TaskContext, task_result
 from zepuppeteer.websites.my_portal import MyPortal
 
 
-async def run(ctx: TaskContext) -> TaskResult:
+@task_result
+async def run(ctx: TaskContext) -> dict:
     # MyPortal is your site's adapter; implement these methods for the real site.
     settings = ctx.profile.settings["my_portal"]
     page = await ctx.browser.new_page()
@@ -853,7 +1351,11 @@ async def run(ctx: TaskContext) -> TaskResult:
     )
     await portal.verify_report(report_path)
     await page.close()
-    return TaskResult(outputs={"report_path": str(report_path)})
+    return {
+        "success": True,
+        "error": "",
+        "outputs": {"report_path": str(report_path)},
+    }
 ```
 
 This example illustrates a custom adapter; `MyPortal` is not included. The working
@@ -868,17 +1370,43 @@ reference is `tasks/demo/fill_form.py` together with `websites/demo.py`.
 - `artifact_dir`: an existing, unique directory for this attempt's files.
 - `run_id` and `step_id`: identifiers for diagnostics and saved outputs.
 
-Return `TaskResult(outputs={...}, message="...")` after verifying success. Outputs
-must be dictionaries containing JSON-compatible values; convert paths to strings.
-Dates, bytes, NaN, and arbitrary Python objects are rejected. Return
-`TaskResult(status="skipped", message="Nothing to export")` when there is no work.
-Raise an exception on failure. `NeedsAttention` marks a manual prerequisite such
-as an expired session or MFA and is never retried, even when retries are enabled.
+Every task must return a dictionary with these required fields:
 
-When a workflow task raises `NeedsAttention`, the runner sends a Telegram alert
+```json
+{
+    "success": true,
+    "error": ""
+}
+```
+
+For failure, return `{"success": false, "error": "The failure description"}`.
+`success` must be a boolean; `error` must be a string, empty on success and
+nonempty on failure. Optional `outputs` and `message` provide workflow data and
+diagnostics. Outputs must be JSON-compatible dictionaries; convert paths to
+strings. Dates, bytes, NaN, and arbitrary Python objects are rejected.
+
+The `@task_result` decorator converts raised exceptions into failure dictionaries
+while allowing cancellation to propagate. A raised `NeedsAttention("MFA is required")`
+returns `success: false` and `error: "MFA is required"`, preserving that exact text.
+All available Colab, Kaggle, VPN, profile setup/opening, and legacy example task
+entry points use this decorator. A Colab keepAlive completion returns normally
+with a result instead of exiting the application. Standalone CLI commands retain
+a nonzero exit code when their task returns a failure dictionary.
+
+`TaskResult` remains a dictionary helper: `TaskResult(outputs={...})` fills the
+required success/error fields, and `TaskResult(success=False, error="...")`
+creates a failure. Use `TaskResult(status="skipped", message="Nothing to export")`
+when there is no work; this is a successful, skipped result. The decorator adds
+`needs_attention: true` for `NeedsAttention` and `false` for other exceptions so
+the runner preserves attention notification behavior. An explicit failure
+dictionary defaults to requiring attention; set `needs_attention: false` for an
+ordinary failure. Returned failure dictionaries are final, and scheduled
+execution never retries any error until the scheduler is restarted.
+
+When a workflow task reports `NeedsAttention`, the runner sends a Telegram alert
 with the profile ID (and Brave display name when configured), platform, and
 description. The platform is the first component of the task name, such as
-`colab` for `colab.open_notebook`. Successful tasks and ordinary failures do not
+`colab` for `colab.start_runtime`. Successful tasks and ordinary failures do not
 send attention alerts.
 
 Configure the bot in `.env` at the repository root:
@@ -955,9 +1483,10 @@ not happen.
 
 To investigate a failure, inspect its history and evidence, fix the cause, and use
 `--profile` to select the affected account for a new run. A new run starts the
-workflow from its first step. Automatic resume, failed-step replay, parallel
-workers, and built-in scheduling are not implemented. The state store provides
-the foundation for adding those later without mixing them into task code.
+workflow from its first step. The `schedule` command automatically resumes
+interrupted workflows from their saved step checkpoints. Manual `run` commands
+do not resume previous runs; failed-step replay and parallel workers are not
+implemented.
 
 Browser data, history outputs, downloads, screenshots, and traces can contain
 account information. They are ignored by Git, retained locally without automatic
@@ -979,7 +1508,9 @@ python -m zepuppeteer --profiles-dir ./profiles --task ./examples/demo_task.py -
 ```
 
 Legacy tasks define `async def run(context, profile)` in a Python file. `context`
-is a Playwright persistent `BrowserContext`. The runner owns browser lifecycle,
+is a Playwright persistent `BrowserContext`. They return the same `success`/`error`
+dictionary; use `@task_result` to convert exceptions into failure dictionaries.
+The runner owns browser lifecycle,
 closes it after the task, and stops at the first failure. Legacy execution does
 not use workflow history, retries, or failure artifacts. Headless legacy mode
 requires a task, except for a dry run. Existing imports of `Profile` and
@@ -1087,7 +1618,18 @@ with `uv run`.
 | `python -m zepuppeteer run --workflow WORKFLOW --headless` | Execute the workflow without visible browser windows. |
 | `python -m zepuppeteer run --workflow demo --group demo` | Run the local demo workflow on the configured demo profile group. |
 | `python -m zepuppeteer run --workflow colab --profile PROFILE` | Run the configured Google Colab notebook workflow for one profile. |
+| `python -m zepuppeteer run --workflow colab_runtime_keep_alive --profile PROFILE` | Perform one keep-alive action on the profile's existing Colab runtime. |
+| `python -m zepuppeteer run --workflow colab_stop_runtime --profile PROFILE` | Interrupt execution, run the `#cleanup` cell to completion, then delete the Colab runtime. |
+| `python -m zepuppeteer run --workflow colab_session --profile PROFILE --no-trace` | Start Colab, keep it active for two hours with an action every 15 minutes, then stop it. |
+| `python -m zepuppeteer schedule --schedule examples/colab_session_schedule.json --dry-run` | Preview the example daily two-hour Colab session schedule without opening a browser. |
 | `python -m zepuppeteer run --workflow kaggle --profile PROFILE` | Verify the configured Kaggle notebook's account, title, and running session. |
+| `mkdir -p schedules` | Create the local schedule directory ignored by Git. |
+| `cp examples/schedule.json schedules/schedule.json` | Copy the schedule template for editing with your profile IDs and timing. |
+| `python -m zepuppeteer schedule --dry-run` | Validate the JSON schedule and preview resolved tasks and due times without side effects. |
+| `python -m zepuppeteer schedule --headless --no-install` | Continuously execute due tasks using installed Brave without visible windows. |
+| `python -m zepuppeteer schedule --schedule PATH` | Run the scheduler with a particular JSON configuration file. |
+| `python -m zepuppeteer schedule --once --headless --no-install` | Run currently due tasks once and exit, reporting failure if any task fails. |
+| `python -m zepuppeteer schedule --profile PROFILE --poll-seconds 60` | Schedule only the selected profile, checking for due work every minute. |
 | `python -m zepuppeteer vpnCheck PROFILE` | Check HTTPS connectivity through the profile's configured VPN without opening Brave. |
 | `python -m zepuppeteer vpnCheck PROFILE --timeout 20 --url https://1.1.1.1/cdn-cgi/trace` | Check VPN connectivity with an explicit timeout and HTTPS probe URL. |
 | `python -m zepuppeteer history` | Print recent workflow execution history as JSON. |
@@ -1110,20 +1652,23 @@ Common options can be combined with the commands that support them:
 V
 | Option | One-line explanation |
 | --- | --- |
-| `--profiles-dir PATH` | Select the profile root for discovery, workflows, profile creation, manual opening, VPN checks, legacy launching, or transfers. |
-| `--layout auto`, `--layout isolated`, `--layout native` | Choose browser-data discovery layout for `profiles`, `run`, or the legacy launcher. |
-| `--config-dir PATH` | Select the group and workflow configuration directory for `profiles` or `run`. |
-| `--group NAME` | Select a named profile group for `profiles` or `run`. |
-| `--profile PROFILE` | Filter `profiles` or `run` by profile directory name; repeat to select multiple names. |
+| `--profiles-dir PATH` | Select the profile root for discovery, workflows, scheduling, profile creation, manual opening, VPN checks, legacy launching, or transfers. |
+| `--layout auto`, `--layout isolated`, `--layout native` | Choose browser-data discovery layout for `profiles`, `run`, `schedule`, or the legacy launcher. |
+| `--config-dir PATH` | Select the group and workflow configuration directory for `profiles`, `run`, or `schedule`. |
+| `--group NAME` | Select a named profile group for `profiles`, `run`, or `schedule`. |
+| `--profile PROFILE` | Filter `profiles`, `run`, or `schedule` by profile directory name; repeat to select multiple names. |
 | `--names` | Print only profile directory names for `profiles`, preserving the selected filters and order. |
-| `--tag TAG` | Require a profile tag for `profiles` or `run`; repeat to require multiple tags. |
-| `--executable PATH` | Choose the Brave executable for workflows, profile creation, manual opening, or legacy launching. |
-| `--no-install` | Fail if Brave is unavailable instead of installing it during workflows, profile creation, or legacy launching. |
-| `--headless` | Hide browser windows for workflows or legacy tasks; actual legacy execution requires `--task`. |
-| `--dry-run` | Preview workflows, profile creation, manual opening, legacy launching, or transfers without performing their changes. |
-| `--state-db PATH` | Choose the SQLite database used by `run` or read by `history`. |
-| `--artifacts-dir PATH` | Choose the task-output and failure-evidence root for `run`. |
-| `--no-trace` | Disable Playwright trace recording for `run`. |
+| `--tag TAG` | Require a profile tag for `profiles`, `run`, or `schedule`; repeat to require multiple tags. |
+| `--executable PATH` | Choose the Brave executable for workflows, scheduling, profile creation, manual opening, or legacy launching. |
+| `--no-install` | Fail if Brave is unavailable instead of installing it during workflows, scheduling, profile creation, or legacy launching. |
+| `--headless` | Hide browser windows for workflows, scheduling, or legacy tasks; actual legacy execution requires `--task`. |
+| `--dry-run` | Preview workflows, scheduling, profile creation, manual opening, legacy launching, or transfers without performing their changes. |
+| `--state-db PATH` | Choose the SQLite database used by `run` and `schedule`, or read by `history`. |
+| `--artifacts-dir PATH` | Choose the task-output and failure-evidence root for `run` or `schedule`. |
+| `--no-trace` | Disable Playwright trace recording for `run` or `schedule`. |
+| `--schedule PATH` | Select the scheduler JSON file (default `./schedules/schedule.json`). |
+| `--poll-seconds SECONDS` | Set the positive number of seconds between scheduler scans (default 30). |
+| `--once` | Process due scheduled tasks in one scan, then exit. |
 | `--brave-dir PATH` | Override native Brave's user-data root for import or export. |
 | `--copy` | Preserve the transfer source instead of moving it during import or export. |
 | `--replace` | Back up and replace an existing matching transfer destination during import or export. |

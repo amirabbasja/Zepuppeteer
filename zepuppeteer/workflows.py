@@ -30,11 +30,15 @@ def workflow_path(value: str, config_dir: str | Path) -> Path:
 
 
 def load_workflow(path: str | Path) -> Workflow:
-    data = read_toml(path)
+    return parse_workflow(read_toml(path), default_name=Path(path).stem)
+
+
+def parse_workflow(data: dict, *, default_name: str = "workflow") -> Workflow:
+    """Validate an in-memory plan using the same rules as a workflow file."""
     unknown = set(data) - {"name", "steps", "on_profile_failure"}
     if unknown:
         raise ValueError(f"Unknown workflow options: {', '.join(sorted(unknown))}")
-    name = data.get("name", Path(path).stem)
+    name = data.get("name", default_name)
     if not isinstance(name, str) or not _ID.fullmatch(name):
         raise ValueError("Workflow name must contain only letters, numbers, underscores, dots, or hyphens.")
     policy = data.get("on_profile_failure", "continue")
@@ -84,7 +88,7 @@ def resolve_tasks(workflow: Workflow) -> dict:
         module = importlib.import_module(f"zepuppeteer.tasks.{step.task}")
         task = getattr(module, "run", None)
         if not inspect.iscoroutinefunction(task):
-            raise ValueError(f"Task {step.task} must define async def run(ctx: TaskContext) -> TaskResult.")
+            raise ValueError(f"Task {step.task} must define async def run(ctx: TaskContext) -> dict.")
         try:
             inspect.signature(task).bind(object())
         except TypeError as error:

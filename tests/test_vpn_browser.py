@@ -22,7 +22,10 @@ class VPNBrowserWrapperTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="zepuppeteer-wrapper-test-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.route = SimpleNamespace(prefix=[], browser_args=["--route-marker"])
+        # Transport fixtures stay in the test process's namespace; production
+        # routes point to their separately created /run/netns entry.
+        self.route = SimpleNamespace(prefix=[], browser_args=["--route-marker"],
+                                     namespace_path=Path("/proc/self/ns/net"))
 
     def browser(self, source):
         path = self.root / "fake browser"
@@ -87,6 +90,25 @@ class VPNBrowserWrapperTests(unittest.TestCase):
         self.assertEqual(process.returncode, 1)
         self.assertIn(b"privilege drop failed", process.stderr)
         self.assertFalse(started.exists())
+
+    def test_wrong_namespace_never_starts_browser_even_when_prefix_succeeds(self):
+        started = self.root / "unexpected"
+        browser = self.browser(f"from pathlib import Path\nPath({str(started)!r}).touch()\n")
+        with vpn_executable(browser, self.route) as wrapper:
+            config = Path(wrapper).parent / "launch.json"
+            data = json.loads(config.read_text())
+            data["namespace_id"][1] += 1
+            config.write_text(json.dumps(data))
+            process = subprocess.run([wrapper], capture_output=True, timeout=10)
+        self.assertEqual(process.returncode, 1)
+        self.assertIn(b"network namespace mismatch", process.stderr)
+        self.assertFalse(started.exists())
+
+    def test_missing_namespace_prevents_launch(self):
+        self.route.namespace_path = self.root / "missing-namespace"
+        with self.assertRaises(FileNotFoundError):
+            with vpn_executable("/brave", self.route):
+                self.fail("An unavailable namespace must prevent browser launch")
 
     def test_playwright_pipe_bytes_survive_descriptor_closure_in_prefix(self):
         browser = self.browser("import os\ndata=os.read(3, 8192)\nos.write(4, data)\n")

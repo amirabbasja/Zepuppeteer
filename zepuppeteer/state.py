@@ -13,6 +13,12 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def _task_result(row) -> dict:
+    return {"success": row["status"] in ("success", "skipped"), "error": row["error"] or "",
+            "task": row["task"], "status": row["status"], "message": row["message"],
+            "outputs": json.loads(row["outputs_json"])}
+
+
 class StateStore:
     def __init__(self, path: str | Path):
         self.path = Path(path).expanduser().resolve()
@@ -59,8 +65,24 @@ class StateStore:
 
     def start_profile(self, run_id: str, profile: str) -> None:
         with self.connection:
-            self.connection.execute("UPDATE profile_runs SET status='running', started_at=? WHERE run_id=? AND profile=?",
+            self.connection.execute("""UPDATE profile_runs SET status='running', started_at=COALESCE(started_at, ?),
+                finished_at=NULL, error=NULL WHERE run_id=? AND profile=?""",
                                     (now(), run_id, profile))
+
+    def workflow_checkpoint(self, run_id: str, workflow: Workflow, profiles):
+        """Validate the identity of a persisted workflow before reusing its steps."""
+        row = self.connection.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        actual_profiles = {item[0] for item in self.connection.execute(
+            "SELECT profile FROM profile_runs WHERE run_id=?", (run_id,))}
+        actual_steps = {tuple(item) for item in self.connection.execute(
+            "SELECT profile, step_id, task FROM step_runs WHERE run_id=?", (run_id,))}
+        expected_steps = {(profile.name, step.id, step.task) for profile in profiles for step in workflow.steps}
+        if (row["workflow"] != workflow.name or actual_profiles != {profile.name for profile in profiles}
+                or actual_steps != expected_steps):
+            raise ValueError(f"Workflow checkpoint does not match the current workflow: {run_id}")
+        return row
 
     def finish_profile(self, run_id: str, profile: str, status: str, error: str | None = None) -> None:
         with self.connection:
@@ -97,13 +119,26 @@ class StateStore:
             self.connection.execute("""UPDATE step_runs SET status='failed', finished_at=?, error=?
                 WHERE run_id=? AND profile=? AND status='running'""", (now(), error, run_id, profile))
 
-    def finish_run(self, run_id: str, status: str) -> None:
+    def finish_run(self, run_id: str, status: str, *, preserve_pending: bool = False) -> None:
         with self.connection:
             self.connection.execute("UPDATE runs SET status=?, finished_at=? WHERE id=?", (status, now(), run_id))
+            if preserve_pending:
+                return
             self.connection.execute("""UPDATE profile_runs SET status='skipped', finished_at=?, error='Run stopped before this profile'
                 WHERE run_id=? AND status='pending'""", (now(), run_id))
             self.connection.execute("""UPDATE step_runs SET status='skipped', finished_at=?, message='Run stopped before this step'
                 WHERE run_id=? AND status='pending'""", (now(), run_id))
+
+    def task_results(self, run_id: str) -> dict:
+        results = {}
+        for row in self.connection.execute("SELECT * FROM step_runs WHERE run_id=? ORDER BY rowid", (run_id,)):
+            results.setdefault(row["profile"], {})[row["step_id"]] = _task_result(row)
+        return results
+
+    def failure_text(self, run_id: str) -> str:
+        return "; ".join(row["error"] for row in self.connection.execute(
+            "SELECT error FROM profile_runs WHERE run_id=? AND status='failed' AND error IS NOT NULL ORDER BY rowid",
+            (run_id,)))
 
 
 def read_history(path: str | Path, *, limit: int = 20, run_id: str | None = None):
@@ -129,6 +164,7 @@ def read_history(path: str | Path, *, limit: int = 20, run_id: str | None = None
         result["steps"] = []
         for row in connection.execute("SELECT * FROM step_runs WHERE run_id=? ORDER BY rowid", (run_id,)):
             step = dict(row)
+            step["result"] = _task_result(row)
             step["outputs"] = json.loads(step.pop("outputs_json"))
             result["steps"].append(step)
         return result

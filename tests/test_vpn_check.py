@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from task_result_assertions import assert_task_failure
+
 from zepuppeteer.cli import main
 from zepuppeteer.models import Profile, Step, TaskContext, TaskResult, Workflow
 from zepuppeteer.tasks import vpnCheck as vpn
@@ -87,18 +89,16 @@ class VPNEntryTests(VPNFixture):
 
     async def test_missing_curl_fails_without_starting_vpn(self):
         with patch(f"{TASK}.shutil.which", return_value=None), patch(f"{TASK}._wireguard") as tunnel:
-            with self.assertRaisesRegex(RuntimeError, "curl"):
-                await vpn.vpnCheck("account-1", profiles_dir=self.root)
+            await assert_task_failure(self, vpn.vpnCheck('account-1', profiles_dir=self.root), 'curl')
         tunnel.assert_not_called()
 
     async def test_bad_profile_names_and_symlinks_fail_before_subprocesses(self):
         with patch(f"{TASK}._command") as command:
             for name in ("../account-1", "..", ".", "a/b", "a\\b", "missing", ""):
-                with self.subTest(name=name), self.assertRaises(ValueError):
-                    await vpn.vpnCheck(name, profiles_dir=self.root)
+                with self.subTest(name=name):
+                    await assert_task_failure(self, vpn.vpnCheck(name, profiles_dir=self.root))
             (self.root / "linked").symlink_to(self.folder, target_is_directory=True)
-            with self.assertRaises(ValueError):
-                await vpn.vpnCheck("linked", profiles_dir=self.root)
+            await assert_task_failure(self, vpn.vpnCheck('linked', profiles_dir=self.root))
             command.assert_not_called()
 
     async def test_invalid_settings_fail_before_dependencies_or_system_changes(self):
@@ -106,15 +106,15 @@ class VPNEntryTests(VPNFixture):
             for content in ('[profile]\nvpn_protocol="openvpn"', '[profile]\nvpn_protocol=2',
                             'profile=[]', '[profile]\nvpn=[]'):
                 self.manifest.write_text(content)
-                with self.subTest(content=content), self.assertRaises(ValueError):
-                    await vpn.vpnCheck("account-1", profiles_dir=self.root)
+                with self.subTest(content=content):
+                    await assert_task_failure(self, vpn.vpnCheck('account-1', profiles_dir=self.root))
             dependency.assert_not_called()
 
     async def test_probe_parameters_are_validated(self):
         for options in ({"timeout": 0}, {"timeout": True}, {"timeout": float("nan")}, {"timeout": 301},
                         {"url": "http://1.1.1.1"}, {"url": "https://user:pass@1.1.1.1"}, {"url": "https://[bad"}):
-            with self.subTest(options=options), self.assertRaises(ValueError):
-                await vpn.vpnCheck("account-1", profiles_dir=self.root, **options)
+            with self.subTest(options=options):
+                await assert_task_failure(self, vpn.vpnCheck('account-1', profiles_dir=self.root, **options))
 
     async def test_workflow_task_uses_selected_manifest_and_params(self):
         ctx = TaskContext(None, Profile("account-1", self.folder / "src", manifest_path=self.manifest),

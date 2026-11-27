@@ -14,6 +14,7 @@ from zepuppeteer.models import NeedsAttention, Profile, Step, TaskResult, Workfl
 from zepuppeteer.runner import run_profiles, run_workflow
 from zepuppeteer.state import StateStore
 from zepuppeteer.tasks.openProfile import openProfile
+from zepuppeteer.workflows import load_workflow
 
 
 class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
@@ -66,6 +67,43 @@ class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.launch.call_args.kwargs["chromium_sandbox"])
         self.assertEqual(self.events, ["VPN connected", "browser closed", "VPN closed"])
 
+    async def test_each_colab_workflow_holds_platform_vpn_for_entire_browser_session(self):
+        self.manifest.write_text(
+            '[profile.platforms.colab]\nuse_vpn=true\n'
+            '[profile.vpn]\nvpn_protocol="v2ray"\nv2ray_link="fixture"\n')
+
+        @contextmanager
+        def wrapper(executable, route):
+            self.assertEqual(route.profile, self.profile)
+            self.assertEqual(route.protocol, "v2ray")
+            self.assertEqual(self.events, ["VPN connected"])
+            yield "/private/vpn-wrapper"
+
+        async def task(ctx):
+            self.assertEqual(ctx.browser._zepuppeteer_vpn_route.protocol, "v2ray")
+            self.assertEqual(self.events, ["VPN connected"])
+            return TaskResult()
+
+        for name in ("colab", "colab_runtime_keep_alive", "colab_stop_runtime"):
+            with self.subTest(workflow=name):
+                self.events.clear()
+                self.launch.reset_mock()
+                workflow = load_workflow(Path("config/workflows") / f"{name}.toml")
+                with patch("zepuppeteer.vpn.VPNRoute.start", AsyncMock(
+                        side_effect=lambda: self.events.append("VPN connected"))) as start, \
+                        patch("zepuppeteer.vpn.VPNRoute.close", AsyncMock(
+                            side_effect=lambda: self.events.append("VPN closed"))) as close, \
+                        patch("zepuppeteer.vpn_browser.vpn_executable", wrapper):
+                    result = await run_workflow(
+                        self.playwright, [self.profile], "/brave", workflow,
+                        {step.task: task for step in workflow.steps}, self.state,
+                        self.root / "artifacts", headless=True, trace=False)
+                self.assertEqual(result.status, "success")
+                start.assert_awaited_once()
+                close.assert_awaited_once()
+                self.assertEqual(self.launch.call_args.kwargs["executable_path"], "/private/vpn-wrapper")
+                self.assertEqual(self.events, ["VPN connected", "browser closed", "VPN closed"])
+
     async def test_vpn_start_failure_never_launches_unprotected_browser(self):
         @asynccontextmanager
         async def unavailable(*args, **kwargs):
@@ -102,6 +140,7 @@ class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
     async def test_legacy_and_profile_setup_launches_use_the_same_vpn(self):
         async def task(context, profile):
             self.assertIs(context._zepuppeteer_vpn_route, self.route)
+            return {"success": True, "error": ""}
         self.browser.on = lambda *_: None
         with patch("zepuppeteer.runner.profile_network", self.network):
             await run_profiles(self.playwright, [self.profile], "/brave", task, headless=True)
@@ -130,10 +169,11 @@ class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
                     self.fail("A running non-VPN instance must never be reused")
         start.assert_not_called()
 
-    async def test_foreign_host_lock_reports_actual_cause_before_allocating_tunnel(self):
+    async def test_foreign_host_lock_with_local_browser_blocks_tunnel_with_actual_cause(self):
         lock = self.profile.user_data_dir / "SingletonLock"
         lock.symlink_to("previous-studio-96984")
         with patch("zepuppeteer.profile_transfer.socket.gethostname", return_value="current-studio"), \
+                patch("zepuppeteer.profile_transfer._no_local_browser", return_value=False), \
                 patch("zepuppeteer.vpn.browser_vpn") as start:
             with self.assertRaises(NeedsAttention) as caught:
                 async with profile_network(self.profile, "/brave"):

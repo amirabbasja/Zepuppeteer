@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from task_result_assertions import assert_task_failure
+
 from zepuppeteer.cli import main
 from zepuppeteer.tasks.openProfile import openProfile
 
@@ -47,7 +49,7 @@ class OpenProfileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "success")
         self.assertEqual(self.spawn.call_args.args, (
             "/usr/bin/brave-browser", f"--user-data-dir={self.browser_data}",
-            "--profile-directory=Profile 2", "--new-window", "--start-fullscreen"))
+            "--profile-directory=Profile 2", "--new-window", "--start-maximized"))
         self.process.wait.assert_awaited_once()
         self.assertEqual({file: file.read_bytes() for file in self.folder.rglob("*") if file.is_file()}, original)
 
@@ -79,8 +81,8 @@ class OpenProfileTests(unittest.IsolatedAsyncioTestCase):
         new.mkdir()
         (new / "profile.toml").write_text("enabled=true\n")
         for name in ("missing", "new"):
-            with self.subTest(name=name), self.assertRaises(ValueError):
-                await openProfile(name, profiles_dir=self.root)
+            with self.subTest(name=name):
+                await assert_task_failure(self, openProfile(name, profiles_dir=self.root))
         self.assertFalse((self.root / "missing").exists())
         self.assertFalse((new / "src").exists())
         self.spawn.assert_not_awaited()
@@ -88,24 +90,22 @@ class OpenProfileTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_names_and_symlinked_accounts_fail_before_launch(self):
         (self.root / "linked").symlink_to(self.folder, target_is_directory=True)
         for name in ("", " ", ".", "..", ".hidden", "../acc-5", "a/b", "a\\b", "a\x00b", "linked"):
-            with self.subTest(name=name), self.assertRaises(ValueError):
-                await openProfile(name, profiles_dir=self.root)
+            with self.subTest(name=name):
+                await assert_task_failure(self, openProfile(name, profiles_dir=self.root))
         self.spawn.assert_not_awaited()
 
     async def test_missing_browser_display_or_root_user_fail_before_launch(self):
-        with patch(f"{MODULE}.find_brave", return_value=None), \
-                self.assertRaisesRegex(RuntimeError, "Brave is not installed"):
-            await openProfile("acc-5", profiles_dir=self.root)
-        with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(RuntimeError, "desktop display"):
-            await openProfile("acc-5", profiles_dir=self.root)
-        with patch(f"{MODULE}.os.getuid", return_value=0), self.assertRaisesRegex(RuntimeError, "not root"):
-            await openProfile("acc-5", profiles_dir=self.root)
+        with patch(f'{MODULE}.find_brave', return_value=None):
+            await assert_task_failure(self, openProfile('acc-5', profiles_dir=self.root), 'Brave is not installed')
+        with patch.dict(os.environ, {}, clear=True):
+            await assert_task_failure(self, openProfile('acc-5', profiles_dir=self.root), 'desktop display')
+        with patch(f'{MODULE}.os.getuid', return_value=0):
+            await assert_task_failure(self, openProfile('acc-5', profiles_dir=self.root), 'not root')
         self.spawn.assert_not_awaited()
 
     async def test_native_browser_failure_is_reported(self):
         self.process.wait.return_value = 7
-        with self.assertRaisesRegex(RuntimeError, "Brave exited with status 7"):
-            await openProfile("acc-5", profiles_dir=self.root)
+        await assert_task_failure(self, openProfile('acc-5', profiles_dir=self.root), 'Brave exited with status 7')
 
     async def test_manual_launch_recovers_previous_studio_locks_but_dry_run_does_not(self):
         lock = self.browser_data / "SingletonLock"
@@ -124,7 +124,8 @@ class OpenProfileTests(unittest.IsolatedAsyncioTestCase):
 class OpenProfileCliTests(unittest.TestCase):
     def test_both_command_names_dispatch_without_discovering_unrelated_profiles(self):
         for command in ("openProfile", "open-profile"):
-            with self.subTest(command=command), patch(f"{MODULE}.openProfile", new_callable=AsyncMock) as task, \
+            with self.subTest(command=command), patch(f"{MODULE}.openProfile", new_callable=AsyncMock,
+                                                     return_value={"success": True, "error": ""}) as task, \
                     patch("zepuppeteer.cli.discover_profiles", side_effect=AssertionError("No discovery needed")):
                 main([command, "acc-5", "--profiles-dir", "/tmp/accounts", "--executable", "/usr/bin/brave",
                       "--dry-run"])

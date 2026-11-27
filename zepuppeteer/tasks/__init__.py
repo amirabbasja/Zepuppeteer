@@ -1,1 +1,1 @@
-"""Reusable async tasks: each module exposes run(TaskContext) -> TaskResult."""
+"""Reusable async tasks return dictionaries with success and error fields."""

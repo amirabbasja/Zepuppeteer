@@ -28,6 +28,11 @@ def _write_private(path, value):
         json.dump(value, stream)
 
 
+def _namespace_id(path):
+    identity = os.stat(path)
+    return [identity.st_dev, identity.st_ino]
+
+
 @contextmanager
 def vpn_executable(executable, route):
     """Yield a browser executable wrapper for the lifetime of one VPN session."""
@@ -40,6 +45,7 @@ def vpn_executable(executable, route):
         _write_private(config, {
             "executable": str(executable), "prefix": list(route.prefix),
             "browser_args": list(route.browser_args), "uid": os.getuid(), "gid": os.getgid(),
+            "namespace_id": _namespace_id(route.namespace_path),
         })
         wrapper = directory / "brave-vpn"
         # Python paths and arguments are literals, never interpolated into a shell.
@@ -57,6 +63,10 @@ def _child(config_path, arguments):
             or os.getgid() != config["gid"] or os.getegid() != config["gid"]
             or config["uid"] == 0):
         raise RuntimeError("VPN browser privilege drop failed; refusing to start Brave.")
+    # Verify the kernel namespace after the launch prefix has run. A failed or
+    # incorrect prefix must never start a browser with the host's direct route.
+    if _namespace_id("/proc/self/ns/net") != config["namespace_id"]:
+        raise RuntimeError("VPN browser network namespace mismatch; refusing to start Brave.")
     # Give the user's browser a distinct process group that the supervisor can
     # terminate without attempting to signal any privileged sudo monitor.
     if os.getpgrp() != os.getpid():

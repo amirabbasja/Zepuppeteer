@@ -2,9 +2,11 @@
 
 from playwright.async_api import BrowserContext, expect
 from zepuppeteer.brave import Profile
+from zepuppeteer.models import task_result
 
 
-async def run(context: BrowserContext, profile: Profile) -> None:
+@task_result
+async def run(context: BrowserContext, profile: Profile) -> dict:
     page = await context.new_page()
     try:
         await page.set_content("""<!doctype html><html><body>
@@ -19,5 +21,6 @@ async def run(context: BrowserContext, profile: Profile) -> None:
         await page.wait_for_function("window.scrollY > 0")
         print(f"Opened a tab, typed, clicked, and scrolled for {profile.name}.", flush=True)
         # For real tasks: await page.goto("https://example.com")
+        return {"success": True, "error": ""}
     finally:
         await page.close()

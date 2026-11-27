@@ -1,4 +1,5 @@
 profiles/
+schedules/
 __pycache__/
 .venv/
 *.egg-info/

@@ -2,9 +2,9 @@ name = "colab"
 on_profile_failure = "continue"
 
 [[steps]]
-task = "colab.open_notebook"
-timeout_seconds = 900
+task = "colab.start_runtime"
+timeout_seconds = 1200
 retries = 0
 
 # The target comes from profile.platforms.colab.notebook_url in profile.toml.
-# The budget includes runtime connection and waiting for the last code cell to start.
+# Allow a 10-minute runtime connection, a 5-minute job start, and navigation checks.

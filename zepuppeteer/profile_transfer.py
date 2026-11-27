@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import tempfile
 from uuid import uuid4
 
@@ -34,33 +35,52 @@ def _no_local_browser() -> bool:
 
 
 def recover_stale_browser_locks(root: Path) -> None:
-    """Back up orphaned locks after a Studio hostname change, before launch.
+    """Back up orphaned locks after a crash or Studio shutdown, before launch.
 
-    Chromium's socket lives in host-local /tmp. A missing socket directory and
-    no local browser distinguish an old Studio's locks from a running browser.
-    Unknown lock formats and live sockets remain untouched.
+    Require no local browser and a missing or abandoned singleton socket. On
+    the same host, also require that the lock's process has exited. Unknown
+    lock formats, live sockets, and inspection failures remain untouched.
     """
     lock = root / "SingletonLock"
     if not lock.is_symlink():
         return
     target = os.readlink(lock)
     hostname, _, pid_text = target.rpartition("-")
-    if not hostname or hostname == socket.gethostname() or not pid_text.isdigit() or int(pid_text) <= 0:
+    if not hostname or not pid_text.isdigit() or int(pid_text) <= 0:
         return
+    if hostname == socket.gethostname():
+        try:
+            os.kill(int(pid_text), 0)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            return
+        else:
+            return
     socket_link = root / "SingletonSocket"
-    if not socket_link.is_symlink():
-        return
-    socket_target = Path(os.readlink(socket_link))
-    if not socket_target.is_absolute():
-        return
-    try:
-        socket_target.parent.stat()
-    except FileNotFoundError:
-        pass
-    except OSError:
-        return
-    else:
-        return
+    if socket_link.is_symlink():
+        socket_target = Path(os.readlink(socket_link))
+        if not socket_target.is_absolute():
+            return
+        try:
+            socket_info = socket_target.stat()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return
+        else:
+            if not stat.S_ISSOCK(socket_info.st_mode):
+                return
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(0.2)
+                    probe.connect(str(socket_target))
+            except (FileNotFoundError, ConnectionRefusedError):
+                pass
+            except OSError:
+                return
+            else:
+                return
     links = {}
     for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
         path = root / name
@@ -68,6 +88,8 @@ def recover_stale_browser_locks(root: Path) -> None:
             links[path] = (path.lstat(), os.readlink(path))
         elif path.exists():
             return
+    if lock not in links or links[lock][1] != target:
+        return
     if not _no_local_browser():
         return
     # Do not move a lock replaced by a browser starting during our inspection.

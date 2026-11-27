@@ -1,0 +1,24 @@
+name = "colab_session"
+on_profile_failure = "continue"
+
+[[steps]]
+id = "start"
+task = "colab.start_runtime"
+timeout_seconds = 1200
+
+[[steps]]
+id = "keep_alive"
+task = "colab.runtime_keep_alive"
+input_from = "start"
+timeout_seconds = 7500
+
+[steps.params]
+duration_minutes = 120
+every_minutes = 15
+task_number = 1
+
+[[steps]]
+id = "stop"
+task = "colab.stop_runtime"
+input_from = "keep_alive"
+timeout_seconds = 900

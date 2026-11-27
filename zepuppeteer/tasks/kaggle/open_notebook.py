@@ -6,7 +6,7 @@ import time
 from urllib.parse import urljoin, urlsplit
 
 from ...config import read_toml
-from ...models import NeedsAttention, TaskContext, TaskResult
+from ...models import NeedsAttention, TaskContext, TaskResult, task_result
 from ...websites.kaggle import KAGGLE_HOSTS, KaggleSite, validate_notebook_url
 
 
@@ -87,6 +87,7 @@ async def check_runtime_connection(page, timeout=15) -> str:
             await page.keyboard.press("Escape")
 
 
+@task_result
 async def run(ctx: TaskContext) -> TaskResult:
     settings = ctx.profile.settings.get("kaggle", {})
     if not isinstance(settings, dict):

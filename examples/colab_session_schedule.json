@@ -1,0 +1,17 @@
+{
+    "timezone": "UTC",
+    "schemes": {
+        "colab_session": {
+            "tasks": {
+                "two_hour_colab": {
+                    "workflow": "colab_session",
+                    "type": "daily",
+                    "at": "09:00"
+                }
+            }
+        }
+    },
+    "profiles": {
+        "acc-5": {"scheme": "colab_session"}
+    }
+}
