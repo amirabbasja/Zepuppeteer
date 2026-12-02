@@ -4,10 +4,15 @@ import asyncio
 import re
 from urllib.parse import urlsplit
 
-from ..models import NeedsAttention
+from ..models import NeedsAttention, SignInRequired
 
 
 KAGGLE_HOSTS = {"kaggle.com", "www.kaggle.com"}
+
+
+def is_sign_in_page(url) -> bool:
+    return url.hostname == "accounts.google.com" or (
+        url.hostname in KAGGLE_HOSTS and url.path.rstrip("/").casefold() in {"/account/login", "/account/signin"})
 
 
 def validate_notebook_url(value: str) -> str:
@@ -37,6 +42,8 @@ class KaggleSite:
 
     async def _check_attention(self, *, check_dialogs=False) -> None:
         url = urlsplit(self.page.url)
+        if is_sign_in_page(url):
+            raise SignInRequired("Kaggle requires sign-in. Complete it manually in this profile.")
         if (url.hostname in {"accounts.google.com", "consent.google.com"}
                 or (url.hostname in KAGGLE_HOSTS and url.path.startswith("/account/"))):
             raise NeedsAttention(
@@ -44,7 +51,10 @@ class KaggleSite:
             )
         if url.hostname not in KAGGLE_HOSTS:
             raise RuntimeError(f"Kaggle redirected to an unexpected website: {self.page.url}")
-        permission = self.page.get_by_role("dialog").filter(has_text=re.compile(
+        dialogs = self.page.get_by_role("dialog")
+        if await dialogs.filter(has_text=re.compile(r"(?:sign|log) in to continue", re.I)).first.is_visible():
+            raise SignInRequired("Kaggle requires sign-in to continue.")
+        permission = dialogs.filter(has_text=re.compile(
             r"you need access|request access|access denied|permission denied|sign in|log in|verify your", re.I)).first
         if await permission.is_visible():
             raise NeedsAttention("This profile needs sign-in, verification, or permission to view the Kaggle notebook.")
@@ -84,7 +94,9 @@ class KaggleSite:
             raise
         await self._check_attention()
         if response is not None:
-            if response.status in (401, 403):
+            if response.status == 401:
+                raise SignInRequired("Kaggle returned HTTP 401 and requires sign-in.")
+            if response.status == 403:
                 raise NeedsAttention(f"Kaggle returned HTTP {response.status}; check this profile's notebook access.")
             if response.status >= 400:
                 raise RuntimeError(f"Kaggle returned HTTP {response.status} while opening the notebook.")

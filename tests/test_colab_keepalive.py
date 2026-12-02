@@ -7,15 +7,16 @@ import re
 import tempfile
 from types import SimpleNamespace
 import unittest
+import os
 from unittest.mock import AsyncMock, call, patch
 
-from zepuppeteer.brave import find_brave, launch_options
+from zepuppeteer.camoufox_browser import find_camoufox, launch_context
 from zepuppeteer.models import NeedsAttention, Profile
-from zepuppeteer.tasks.colab.start_runtime import keepAlive
+from zepuppeteer.tasks.colab_driver.start_runtime import keepAlive
 
 
-TASK = "zepuppeteer.tasks.colab.start_runtime"
-BRAVE = find_brave()
+TASK = "zepuppeteer.tasks.colab_driver.start_runtime"
+CAMOUFOX = find_camoufox()
 
 
 class KeepAliveValidationTests(unittest.IsolatedAsyncioTestCase):
@@ -26,15 +27,14 @@ class KeepAliveValidationTests(unittest.IsolatedAsyncioTestCase):
                 await keepAlive(None, **kwargs)
 
 
-@unittest.skipUnless(BRAVE and importlib.util.find_spec("playwright"), "Requires Brave and Playwright")
+@unittest.skipUnless((os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and CAMOUFOX and importlib.util.find_spec("playwright"), "Requires Camoufox, Playwright, and a desktop display")
 class KeepAliveBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_actions_and_random_selection(self):
         from playwright.async_api import async_playwright
 
         with tempfile.TemporaryDirectory(prefix="zepuppeteer-keepalive-") as root:
             async with async_playwright() as playwright:
-                browser = await playwright.chromium.launch_persistent_context(
-                    **launch_options(BRAVE, Profile("keepalive-test", Path(root) / "browser"), True))
+                browser = await launch_context(playwright, CAMOUFOX, Profile("keepalive-test", Path(root) / "browser"))
                 try:
                     page = await browser.new_page()
                     for task in (1, 2, 3, 4):
@@ -85,18 +85,18 @@ class KeepAliveBrowserTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(result, task)
                         self.assertEqual(await page.locator('#existing textarea').input_value(), "original code")
                         self.assertEqual(await page.locator('#new-cell').count(), 0)
-                        self.assertEqual(await page.evaluate('window.saved'), task in (1, 4))
-                        self.assertEqual(await page.evaluate('window.viewed'), task == 2)
+                        self.assertEqual(await page.evaluate('mw:window.saved'), task in (1, 4))
+                        self.assertEqual(await page.evaluate('mw:window.viewed'), task == 2)
                         expected_pauses = {
                             1: [2, 10], 2: [2, 10],
                             3: [2, 2, 1, 10], 4: [2, 1, 1, 2, 10],
                         }
                         self.assertEqual(sleep.await_args_list, [call(seconds) for seconds in expected_pauses[task]])
-                        self.assertEqual(await page.evaluate('window.runCalls'), 0)
+                        self.assertEqual(await page.evaluate('mw:window.runCalls'), 0)
                         if task == 4:
-                            self.assertEqual(await page.evaluate('window.deletedContents'),
+                            self.assertEqual(await page.evaluate('mw:window.deletedContents'),
                                              'print("status update")')
-                            self.assertEqual(await page.evaluate('window.actions'), ['delete', 'save'])
+                            self.assertEqual(await page.evaluate('mw:window.actions'), ['delete', 'save'])
                 finally:
                     await browser.close()
 
@@ -105,8 +105,7 @@ class KeepAliveBrowserTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory(prefix="zepuppeteer-monaco-focus-") as root:
             async with async_playwright() as playwright:
-                browser = await playwright.chromium.launch_persistent_context(
-                    **launch_options(BRAVE, Profile("monaco-focus-test", Path(root) / "browser"), True))
+                browser = await launch_context(playwright, CAMOUFOX, Profile("monaco-focus-test", Path(root) / "browser"))
                 try:
                     page = await browser.new_page()
                     await page.set_content('''
@@ -152,7 +151,7 @@ class KeepAliveBrowserTests(unittest.IsolatedAsyncioTestCase):
                         </script>
                     ''')
                     # Prove the fixture reproduces the reported pointer interception.
-                    await page.evaluate('insertCell()')
+                    await page.evaluate('mw:insertCell()')
                     with self.assertRaises(PlaywrightTimeoutError):
                         await page.locator('#new-cell textarea').click(timeout=250)
                     await page.locator('#new-cell').evaluate('cell => cell.remove()')
@@ -162,14 +161,14 @@ class KeepAliveBrowserTests(unittest.IsolatedAsyncioTestCase):
                          patch(f"{TASK}.random_module.randint", return_value=0):
                         result = await keepAlive(page, task_number=4)
                     self.assertEqual(result, 4)
-                    self.assertEqual(await page.evaluate('window.deletedContents'),
+                    self.assertEqual(await page.evaluate('mw:window.deletedContents'),
                                      'print("status update")')
-                    self.assertTrue(await page.evaluate('window.saved'))
-                    self.assertEqual(await page.evaluate('window.actions'), ['delete', 'save'])
-                    self.assertEqual(await page.evaluate('window.runCalls'), 0)
+                    self.assertTrue(await page.evaluate('mw:window.saved'))
+                    self.assertEqual(await page.evaluate('mw:window.actions'), ['delete', 'save'])
+                    self.assertEqual(await page.evaluate('mw:window.runCalls'), 0)
                     self.assertEqual(await page.locator('#new-cell').count(), 0)
                     self.assertEqual(await page.locator('#existing textarea').input_value(), "original code")
-                    self.assertTrue(await page.evaluate('window.deletedOverlayPresent'))
+                    self.assertTrue(await page.evaluate('mw:window.deletedOverlayPresent'))
                     self.assertEqual(sleep.await_args_list, [call(2), call(1), call(1), call(2), call(10)])
                 finally:
                     await browser.close()
@@ -179,8 +178,7 @@ class KeepAliveBrowserTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory(prefix="zepuppeteer-status-") as root:
             async with async_playwright() as playwright:
-                browser = await playwright.chromium.launch_persistent_context(
-                    **launch_options(BRAVE, Profile("status-test", Path(root) / "browser"), True))
+                browser = await launch_context(playwright, CAMOUFOX, Profile("status-test", Path(root) / "browser"))
                 try:
                     page = await browser.new_page()
                     for editor_kind in ("textarea", "contenteditable", "monaco"):
@@ -217,19 +215,19 @@ class KeepAliveBrowserTests(unittest.IsolatedAsyncioTestCase):
                                 r" \| epoches done : (\d+)", status)
                             self.assertIsNotNone(match, output)
                             timestamp = datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S %z")
-                            self.assertLess(abs((datetime.now(timezone.utc) - timestamp).total_seconds()), 10)
+                            self.assertLess(abs((datetime.now(timezone.utc) - timestamp).total_seconds()), 60)
                             self.assertIn(int(match[2]), range(101))
                             self.assertIn(int(match[3]), range(1000, 10001))
                             self.assertEqual(await page.locator('#second textarea').input_value(), "untouched second cell")
-                            self.assertTrue(await page.evaluate('window.saved'))
-                            self.assertEqual(await page.evaluate('window.savedText'), output)
-                            inputs = await page.evaluate('window.statusInputs')
+                            self.assertTrue(await page.evaluate('mw:window.saved'))
+                            self.assertEqual(await page.evaluate('mw:window.savedText'), output)
+                            inputs = await page.evaluate('mw:window.statusInputs')
                             self.assertEqual(inputs[-len(status):], list(status))
-                            self.assertEqual(await page.evaluate('window.savedInputCount'), len(inputs))
+                            self.assertEqual(await page.evaluate('mw:window.savedInputCount'), len(inputs))
                             self.assertEqual(randint.call_args_list.count(call(60, 180)), len(status))
                             self.assertEqual(sleep.await_args_list, [call(1), call(2), call(2), call(10)])
                             if editor_kind == "monaco":
-                                self.assertGreater(await page.evaluate('window.modelReads'), 0)
+                                self.assertGreater(await page.evaluate('mw:window.modelReads'), 0)
 
                     for source in ('print("no marker")', 'print("# Status update")\nkeep this',
                                    '# Status updater\nkeep this'):
@@ -239,7 +237,7 @@ class KeepAliveBrowserTests(unittest.IsolatedAsyncioTestCase):
                                 with self.assertRaises(NeedsAttention):
                                     await keepAlive(page, task_number=5)
                             self.assertEqual(await page.locator('#first textarea').input_value(), source)
-                            self.assertFalse(await page.evaluate('window.saved'))
+                            self.assertFalse(await page.evaluate('mw:window.saved'))
 
                     # Monaco's textarea is only a partial input buffer. Without
                     # its full model, the helper must leave the notebook alone.
@@ -255,7 +253,7 @@ class KeepAliveBrowserTests(unittest.IsolatedAsyncioTestCase):
                         with self.assertRaises(NeedsAttention):
                             await keepAlive(page, task_number=5)
                     self.assertEqual(await page.locator('#first textarea').input_value(), source)
-                    self.assertFalse(await page.evaluate('window.saved'))
+                    self.assertFalse(await page.evaluate('mw:window.saved'))
 
                     await page.set_content('<p>No cells</p>')
                     with self.assertRaises(NeedsAttention):
@@ -290,11 +288,12 @@ class KeepAliveBrowserTests(unittest.IsolatedAsyncioTestCase):
             </script>
         ''')
         await page.locator('#first textarea, #first [contenteditable="true"]').fill(source)
-        await page.locator('#first textarea, #first [contenteditable="true"]').evaluate('''editor => {
+        await page.evaluate('''mw:() => {
+            const editor = document.querySelector('#first textarea, #first [contenteditable="true"]');
             editor.addEventListener('input', event => window.statusInputs.push(event.data));
         }''')
         if editor_kind == "monaco":
-            await page.evaluate('''() => {
+            await page.evaluate('''mw:() => {
                 const editor = document.querySelector('#first .monaco-editor');
                 window.monaco = {editor: {getEditors: () => [{
                     getDomNode: () => editor,

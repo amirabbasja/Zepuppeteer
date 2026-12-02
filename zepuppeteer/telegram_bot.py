@@ -1,22 +1,92 @@
-"""Read-only Telegram commands for the active scheduler, with chat authorization."""
+"""Authorized Telegram queries, shared listener ownership, and offline recovery."""
 
 import asyncio
-from contextlib import asynccontextmanager
-from datetime import datetime
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timedelta
 import hashlib
 import json
 import sys
+from uuid import uuid4
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from .notifications import _send_telegram, _telegram_credentials
+from .notifications import _send_telegram, _telegram_credentials, deliver_sign_in_notices
 from .schedule_config import utcnow
+from .state import default_state_db
+from .telegram_commands import initialize, request_reply, run_requests
 
 
-HELP = ("Scheduler commands:\n/schedules [profile] — configured task schedules\n"
+HELP = ("Zepuppeteer commands:\n/ping — check the command listener\n"
+        "/schedules [profile] — configured task schedules\n"
         "/history [profile] — last 10 completed attempts\n"
         "/upcoming [profile] — next due time for each task\n"
-        "/status [profile] — running, waiting, and suspended tasks\n/help — this list")
+        "/status [profile] — active processes and saved task status\n"
+        "/run WORKFLOW PROFILE — queue a desktop workflow\n"
+        "/stop [REQUEST_ID] — cancel a Telegram workflow request\n"
+        "/requests — last 10 workflow requests\n/help — this list")
+
+BOT_LOCK_DIR = default_state_db().parent
+
+
+def _has_table(state, name):
+    return state.connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def _active_sessions(state, now):
+    if not _has_table(state, "telegram_sessions"):
+        return []
+    return state.connection.execute("SELECT * FROM telegram_sessions WHERE stopped_at IS NULL AND heartbeat_at >= ?",
+                                    ((now - timedelta(seconds=15)).isoformat(),)).fetchall()
+
+
+def _runtime_status(state, profile, now):
+    sessions = [row for row in _active_sessions(state, now) if row["command"] != "bot"
+                and (not profile or profile in json.loads(row["profiles_json"]))]
+    if not sessions:
+        return "No active Zepuppeteer job process. The Telegram listener is online."
+    return "Active Zepuppeteer processes:\n" + "\n".join(
+        f"{row['command']} ({', '.join(json.loads(row['profiles_json'])) or 'all selected profiles'})"
+        f" — started {row['started_at']}" for row in sessions)
+
+
+def _saved_reply(command, profile, state, now):
+    """Query saved state without recovering, starting, or rescheduling any jobs."""
+    if command == "/history":
+        attempts = [dict(row) for row in state.connection.execute("""
+            SELECT profile, task_id AS name, status, started_at, finished_at, error
+            FROM scheduled_runs WHERE finished_at IS NOT NULL AND (? IS NULL OR profile=?)
+            ORDER BY id DESC LIMIT 10""", (profile, profile))]
+        attempts += [dict(row) for row in state.connection.execute("""
+            SELECT p.profile, r.workflow AS name, p.status, p.started_at, p.finished_at, p.error
+            FROM profile_runs p JOIN runs r ON r.id=p.run_id
+            WHERE p.finished_at IS NOT NULL AND (? IS NULL OR p.profile=?)
+              AND NOT EXISTS (SELECT 1 FROM scheduled_runs s WHERE s.run_id=r.id)
+            ORDER BY p.finished_at DESC LIMIT 10""", (profile, profile))]
+        attempts.sort(key=lambda row: row["finished_at"], reverse=True)
+        return "Recent completed attempts:\n" + "\n".join(
+            f"{r['profile']} / {r['name']}: {r['status']}\n  Started: {r['started_at']}"
+            f"\n  Finished: {r['finished_at']}" + (f"\n  Error: {r['error']}" if r["error"] else "")
+            for r in attempts[:10]) if attempts else "No completed attempts recorded yet."
+    rows = state.connection.execute("""SELECT * FROM schedule_entries
+        WHERE (? IS NULL OR profile=?) ORDER BY next_run_at, profile, task_id""", (profile, profile)).fetchall()
+    if not rows:
+        return "No saved schedules match. Start the scheduler once to register its configuration."
+    active = any(row["command"] == "schedule" for row in _active_sessions(state, now))
+    lines = ["Saved schedules:" if command == "/schedules" else "Saved scheduler state:"]
+    if not active:
+        lines.append("Scheduler is offline. These are last recorded values, not live execution or eligible due times.")
+    for row in rows:
+        lines.append(f"{row['profile']} / {row['task_id']}: {row['status']}\n"
+                     f"  Saved next time: {row['next_run_at']}")
+        if command == "/schedules" and _has_table(state, "telegram_schedule_definitions"):
+            definition = state.connection.execute("""SELECT timing_json FROM telegram_schedule_definitions
+                WHERE config=? AND profile=? AND task_id=?""", (row["config"], row["profile"], row["task_id"])).fetchone()
+            if definition:
+                lines.append("  " + definition["timing_json"])
+        if row["error"]:
+            lines.append("  Error: " + row["error"])
+    return "\n".join(lines)
 
 
 def _fetch_updates(token, offset):
@@ -45,26 +115,21 @@ def command_reply(text, jobs, state, *, now=None):
     command = parts[0].split("@", 1)[0].lower()
     if command in ("/start", "/help"):
         return HELP
+    if command == "/ping":
+        return "Zepuppeteer Telegram listener is online."
     if command not in ("/schedules", "/history", "/upcoming", "/status"):
         return "Unknown command.\n" + HELP
-    selected = [job for job in jobs if len(parts) == 1 or job.profile.name == parts[1]]
-    if not selected:
-        return "No scheduled tasks match that profile. Use /schedules to list profiles."
     now = now or utcnow()
+    profile = parts[1] if len(parts) > 1 else None
     if command == "/history":
-        attempts = []
-        for job in selected:
-            attempts.extend((row, job) for row in state.connection.execute("""
-                SELECT * FROM scheduled_runs WHERE config=? AND profile=? AND task_id=?
-                    AND finished_at IS NOT NULL ORDER BY id DESC LIMIT 10""", job.key))
-        attempts.sort(key=lambda item: item[0]["id"], reverse=True)
-        lines = ["Recent completed attempts (newest first):"]
-        for row, job in attempts[:10]:
-            lines.append(f"{job.profile.name} / {job.id}: {row['status']}\n"
-                         f"  Started: {_time(row['started_at'], job)}\n"
-                         f"  Finished: {_time(row['finished_at'], job)}"
-                         + (f"\n  Error: {row['error']}" if row["error"] else ""))
-        return "\n".join(lines) if attempts else "No completed scheduler attempts recorded yet."
+        return _saved_reply(command, profile, state, now)
+    if not jobs:
+        reply = _saved_reply(command, profile, state, now)
+        return _runtime_status(state, profile, now) + "\n\n" + reply if command == "/status" else reply
+    selected = [job for job in jobs if profile is None or job.profile.name == profile]
+    if not selected:
+        reply = "No scheduled tasks match that profile. Use /schedules to list profiles."
+        return _runtime_status(state, profile, now) + "\n\n" + reply if command == "/status" else reply
     rows = [(job, state.entry(job)) for job in selected]
     if command == "/upcoming":
         rows.sort(key=lambda item: item[1]["next_run_at"] if item[1] else "")
@@ -88,7 +153,10 @@ def command_reply(text, jobs, state, *, now=None):
             due = datetime.fromisoformat(row["next_run_at"]) <= now
             lines.append(f"{prefix}: {'due / waiting in queue' if due else 'waiting'}\n"
                          f"  Next: {_time(row['next_run_at'], job)}\n  Last status: {row['status']}")
-    return "\n".join(lines)
+    reply = "\n".join(lines)
+    if command == "/status":
+        reply = _runtime_status(state, profile, now) + "\n\n" + reply
+    return reply
 
 
 def message_chunks(text, limit=3500):
@@ -105,19 +173,35 @@ def message_chunks(text, limit=3500):
         yield "".join(chunk)
 
 
-async def poll_commands(jobs, state, token, chat_id, *, poll_seconds=3):
+async def poll_commands(jobs, state, token, chat_id, *, poll_seconds=3,
+                        profiles_dir="./profiles", config_dir="./config"):
     bot = hashlib.sha256(token.encode()).hexdigest()
     row = state.connection.execute("SELECT offset FROM telegram_offsets WHERE bot=?", (bot,)).fetchone()
     offset = row["offset"] if row else 0
+    started_at = utcnow().timestamp()
     while True:
         try:
-            updates = await asyncio.to_thread(_fetch_updates, token, offset)
+            # Keep ownership until the bounded HTTP request exits on cancellation;
+            # cancelling to_thread alone would leave a getUpdates call in flight.
+            fetch = asyncio.create_task(asyncio.to_thread(_fetch_updates, token, offset))
+            try:
+                updates = await asyncio.shield(fetch)
+            except asyncio.CancelledError:
+                await asyncio.gather(fetch, return_exceptions=True)
+                raise
             for update in updates:
+                if update["update_id"] < offset:
+                    continue
                 message = update.get("message", {})
                 # Other chats must never receive scheduler data or replies.
                 if str(message.get("chat", {}).get("id")) == chat_id and not message.get("from", {}).get("is_bot"):
-                    reply = command_reply(message.get("text", ""), jobs, state)
+                    reply = request_reply(message.get("text", ""), state, token, update["update_id"],
+                                          sent_at=message.get("date"), profiles_dir=profiles_dir, config_dir=config_dir)
+                    if reply is None:
+                        reply = command_reply(message.get("text", ""), jobs, state)
                     if reply:
+                        if message.get("date", started_at) < started_at - 15:
+                            reply = "Delayed command received after listener downtime; answering with current state.\n\n" + reply
                         for chunk in message_chunks(reply):
                             await asyncio.to_thread(_send_telegram, token, chat_id, chunk)
                 offset = update["update_id"] + 1
@@ -131,21 +215,119 @@ async def poll_commands(jobs, state, token, chat_id, *, poll_seconds=3):
         await asyncio.sleep(poll_seconds)
 
 
+@contextmanager
+def listener_lock(token):
+    """Use one local getUpdates consumer per token, even across state databases."""
+    import fcntl
+
+    BOT_LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    path = BOT_LOCK_DIR / (".telegram-" + hashlib.sha256(token.encode()).hexdigest() + ".lock")
+    with path.open("a") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+async def _listener(jobs, state, token, chat_id, *, profiles_dir, config_dir):
+    while True:
+        with listener_lock(token) as owner:
+            if owner:
+                executor = asyncio.create_task(run_requests(state, token, chat_id,
+                    profiles_dir=profiles_dir, config_dir=config_dir))
+                poller = asyncio.create_task(poll_commands(jobs, state, token, chat_id,
+                    profiles_dir=profiles_dir, config_dir=config_dir))
+                try:
+                    done, _ = await asyncio.wait({executor, poller}, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        task.result()
+                except Exception as error:
+                    print(f"Telegram listener failed ({type(error).__name__}); retrying.", file=sys.stderr, flush=True)
+                finally:
+                    executor.cancel()
+                    poller.cancel()
+                    await asyncio.gather(executor, poller, return_exceptions=True)
+        await asyncio.sleep(3)
+
+
+async def _heartbeat(state, session):
+    while True:
+        with state.connection:
+            state.connection.execute("UPDATE telegram_sessions SET heartbeat_at=? WHERE id=?",
+                                     (utcnow().isoformat(), session))
+        await asyncio.sleep(3)
+
+
+async def _retry_sign_in_notices(state):
+    while True:
+        await deliver_sign_in_notices(state)
+        await asyncio.sleep(30)
+
+
 @asynccontextmanager
-async def telegram_scheduler_bot(jobs, state, *, enabled=True):
-    worker = None
+async def telegram_scheduler_bot(jobs, state, *, enabled=True, command="schedule", profiles=(), required=False,
+                                 profiles_dir="./profiles", config_dir="./config"):
+    workers = []
+    session = None
     if enabled:
         try:
             token, chat_id = _telegram_credentials()
-            if token and chat_id:
-                int(chat_id)  # Commands require the numeric ID received in Telegram updates.
-                worker = asyncio.create_task(poll_commands(jobs, state, token, chat_id))
+            if not token or not chat_id:
+                if required:
+                    raise ValueError("Configure telegram_bot_token and numeric telegram_chat_id in .env first.")
+            else:
+                int(chat_id)
+                initialize(state)
+                session = uuid4().hex
+                now = utcnow().isoformat()
+                with state.connection:
+                    state.connection.execute("INSERT INTO telegram_sessions VALUES (?, ?, ?, ?, ?, NULL)",
+                        (session, command, json.dumps(list(profiles) or sorted({j.profile.name for j in jobs})), now, now))
+                    for job in jobs:
+                        state.connection.execute("INSERT OR REPLACE INTO telegram_schedule_definitions VALUES (?, ?, ?, ?)",
+                                                 (*job.key, json.dumps(job.recurrence.as_dict())))
+                workers = [asyncio.create_task(_listener(jobs, state, token, chat_id,
+                                                       profiles_dir=profiles_dir, config_dir=config_dir)),
+                           asyncio.create_task(_heartbeat(state, session))]
+                if command == "bot":
+                    workers.append(asyncio.create_task(_retry_sign_in_notices(state)))
         except Exception as error:
+            if required:
+                raise
             print(f"Telegram commands unavailable ({type(error).__name__}); check bot credentials and numeric chat ID.",
                   file=sys.stderr, flush=True)
     try:
         yield
     finally:
-        if worker is not None:
+        for worker in workers:
             worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
+        await asyncio.gather(*workers, return_exceptions=True)
+        if session is not None:
+            with state.connection:
+                state.connection.execute("UPDATE telegram_sessions SET stopped_at=? WHERE id=?",
+                                         (utcnow().isoformat(), session))
+
+
+@asynccontextmanager
+async def telegram_app_bot(command, *, state_db=None, profiles=(), required=False,
+                           profiles_dir="./profiles", config_dir="./config"):
+    # Avoid creating a database for ordinary commands without bot credentials.
+    if not required:
+        try:
+            token, chat_id = _telegram_credentials()
+        except Exception:
+            print("Telegram commands unavailable; check bot credentials.", file=sys.stderr, flush=True)
+            token, chat_id = "", ""
+        if not token or not chat_id:
+            yield
+            return
+    from .scheduler import ScheduleStore
+    with ScheduleStore(state_db) as state:
+        async with telegram_scheduler_bot([], state, command=command, profiles=profiles, required=required,
+                                           profiles_dir=profiles_dir, config_dir=config_dir):
+            yield

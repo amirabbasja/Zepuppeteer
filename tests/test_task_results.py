@@ -32,6 +32,8 @@ class TaskResultTests(unittest.IsolatedAsyncioTestCase):
                       {"success": True, "error": "Unexpected error"},
                       {"success": True, "error": "", "status": "failed"},
                       {"success": True, "error": "", "needs_attention": "yes"},
+                      {"success": False, "error": "Signed out", "sign_in_required": "yes"},
+                      {"success": True, "error": "", "sign_in_required": True},
                       {"success": True, "error": "", "outputs": {"invalid": Path("file")}}):
             with self.subTest(value=value), self.assertRaises((ValueError, TypeError)):
                 normalize_task_result(value)
@@ -81,9 +83,9 @@ class AvailableTaskResultTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_all_available_entry_points_return_failure_dicts(self):
         cases = [
-            ("colab.start_runtime", "run", "read_toml", (self.ctx,), {}),
-            ("colab.runtime_keep_alive", "run", "load_colab_settings", (self.ctx,), {}),
-            ("colab.stop_runtime", "run", "load_colab_settings", (self.ctx,), {}),
+            ("colab_driver.start_runtime", "run", "read_toml", (self.ctx,), {}),
+            ("colab_driver.runtime_keep_alive", "run", "load_colab_settings", (self.ctx,), {}),
+            ("colab_driver.stop_runtime", "run", "load_colab_settings", (self.ctx,), {}),
             ("kaggle.open_notebook", "run", "read_toml", (self.ctx,), {}),
             ("vpnCheck", "run", "_check", (self.ctx,), {}),
             ("vpnCheck", "vpnCheck", "_manifest", ("account",), {"profiles_dir": self.root}),
@@ -125,16 +127,16 @@ class AvailableTaskResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error"], "Browser needs attention")
 
     async def test_colab_keepalive_returns_normally_instead_of_exiting(self):
-        module = importlib.import_module("zepuppeteer.tasks.colab.runtime_keep_alive")
+        module = importlib.import_module("zepuppeteer.tasks.colab_driver.runtime_keep_alive")
         self.ctx.profile.manifest_path.write_text(
             '[profile.platforms.colab]\nlogin_username="account@example.test"\n'
             'notebook_name="My Notebook"\nnotebook_url="https://colab.research.google.com/drive/test"\n')
         page = SimpleNamespace(title=AsyncMock(return_value="My Notebook - Colab"), close=AsyncMock())
         self.ctx.browser.new_page = AsyncMock(return_value=page)
         site = SimpleNamespace(open_notebook=AsyncMock())
-        with patch("zepuppeteer.tasks.colab.start_runtime.ColabSite", return_value=site), \
+        with patch("zepuppeteer.tasks.colab_driver.start_runtime.ColabSite", return_value=site), \
                 patch.object(module, "asyncio", SimpleNamespace(sleep=AsyncMock())), \
-                patch("zepuppeteer.tasks.colab.start_runtime.check_login", AsyncMock(return_value="logged_in")), \
+                patch("zepuppeteer.tasks.colab_driver.start_runtime.check_login", AsyncMock(return_value="logged_in")), \
                 patch.object(module, "check_runtime_connection", AsyncMock(return_value="connecting")), \
                 patch.object(module, "get_last_cell_output", AsyncMock(side_effect=["before", "after"])), \
                 patch.object(module, "keepAlive", AsyncMock(return_value=5)), redirect_stdout(io.StringIO()):
@@ -147,10 +149,13 @@ class AvailableTaskResultTests(unittest.IsolatedAsyncioTestCase):
     def test_cli_commands_fail_when_their_tasks_return_failure_dicts(self):
         for module_name, entry in (("createProfile", "createProfile"), ("openProfile", "openProfile"),
                                    ("vpnCheck", "vpnCheck")):
+            args = [entry, "account"]
+            if entry == "openProfile":
+                args += ["--browser", "brave"]
             with self.subTest(command=entry), \
                     patch(f"zepuppeteer.tasks.{module_name}.{entry}",
                           AsyncMock(return_value={"success": False, "error": "Task failed"})), \
                     redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
                 with self.assertRaises(SystemExit) as error:
-                    main([entry, "account"])
+                    main(args)
                 self.assertEqual(error.exception.code, 1)

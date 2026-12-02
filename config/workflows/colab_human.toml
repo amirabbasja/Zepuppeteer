@@ -1,0 +1,10 @@
+name = "colab_human"
+on_profile_failure = "continue"
+
+[[steps]]
+task = "colab_human.start_runtime"
+timeout_seconds = 1200
+retries = 0
+
+# The target comes from profile.platforms.colab.notebook_url in profile.toml.
+# Allow a 10-minute runtime connection, resource checks, and the Run all click.

@@ -1,0 +1,13 @@
+name = "colab_human_runtime_keep_alive"
+on_profile_failure = "continue"
+
+[[steps]]
+task = "colab_human.runtime_keep_alive"
+timeout_seconds = 300
+retries = 0
+
+# Omit task_number or set it to "random" to choose one of the two non-editing actions at random.
+# 1: File > Save. 2: Scroll up/down and focus the #config cell without running it.
+# To select an action explicitly, add:
+# [steps.params]
+# task_number = 1

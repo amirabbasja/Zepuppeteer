@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shlex
 import sys
+import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -57,21 +58,45 @@ def _profile_name(profile: Profile) -> str:
 
 async def notify_attention(profile: Profile, platform: str, description: str) -> bool:
     """Send one plain-text alert; never replace the underlying workflow failure."""
-    return await _notify(profile, f"🔴 Attention needed\nProfile: {_profile_name(profile)}\n"
+    return await _notify(profile.name, f"🔴 Attention needed\nProfile: {_profile_name(profile)}\n"
                          f"Platform: {platform}\nDescription: {description}")
 
 
 async def notify_scheduler_event(profile: Profile, task: str, event: str, *, success=None, error="") -> bool:
-    headers = {"task_start": "Task started", "Task_finish": "Task finished", "task_errors": "Task error"}
+    headers = {"task_start": "Task started", "Task_finish": "Task finished", "task_errors": "Task error",
+               "workflow_unfinished": "Workflow could not finalize properly"}
     message = f"{headers[event]}\nProfile: {_profile_name(profile)}\nTask: {task}"
     if success is not None:
         message += f"\nSuccess: {str(success).lower()}"
     if error:
         message += f"\nError: {error}"
-    return await _notify(profile, message)
+    return await _notify(profile.name, message)
 
 
-async def _notify(profile: Profile, message: str) -> bool:
+async def deliver_sign_in_notices(state) -> None:
+    """Claim each committed notice before sending so concurrent runners cannot both send it."""
+    db = state.connection
+    pending = db.execute("""SELECT rowid, * FROM sign_in_notices
+        WHERE delivered_at IS NULL AND claimed_until <= ? ORDER BY rowid""", (time.time(),)).fetchall()
+    for row in pending:
+        now = time.time()
+        lease = now + 60
+        with db:
+            claimed = db.execute("""UPDATE sign_in_notices SET claimed_until=?
+                WHERE rowid=? AND delivered_at IS NULL AND claimed_until <= ?""", (lease, row["rowid"], now))
+        if not claimed.rowcount:
+            continue
+        title = "Task skipped because sign-in is required" if row["kind"] == "skipped" else "Profile paused for sign-in"
+        message = (f"{title}\nProfile: {row['profile']}\nWorkflow: {row['workflow']}\n"
+                   f"Step: {row['step_id']}\nTask: {row['task']}\nRun: {row['run_id']}\nReason: {row['reason']}")
+        delivered = await _notify(row["profile"], message)
+        with db:
+            db.execute("""UPDATE sign_in_notices SET claimed_until=0,
+                delivered_at=CASE WHEN ? THEN CURRENT_TIMESTAMP END WHERE rowid=? AND claimed_until=?""",
+                (delivered, row["rowid"], lease))
+
+
+async def _notify(profile_name: str, message: str) -> bool:
     try:
         token, chat_id = _telegram_credentials()
         if not token or not chat_id:
@@ -90,5 +115,5 @@ async def _notify(profile: Profile, message: str) -> bool:
         print(f"Telegram alert not sent ({detail}); the original task failure is preserved.",
               file=sys.stderr, flush=True)
         return False
-    print(f"[{profile.name}] Telegram alert accepted (message ID: {message_id}).", flush=True)
+    print(f"[{profile_name}] Telegram alert accepted (message ID: {message_id}).", flush=True)
     return True

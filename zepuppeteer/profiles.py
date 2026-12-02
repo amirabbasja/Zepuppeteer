@@ -47,7 +47,8 @@ def _profile_directory(root: Path, configured: str | None) -> str | None:
     return directories[0] if directories else None
 
 
-def load_profile(entry: Path, *, native: bool = False, initialize: bool = False) -> Profile:
+def load_profile(entry: Path, *, native: bool = False, initialize: bool = False,
+                 browser: str = "brave", defer_browser: bool = False) -> Profile:
     """Read one account, optionally planning browser data that setup will create."""
     manifest = entry / "profile.toml"
     if manifest.is_symlink():
@@ -65,6 +66,20 @@ def load_profile(entry: Path, *, native: bool = False, initialize: bool = False)
     if not isinstance(browser_metadata, dict):
         raise ValueError(f"profile must be a table in {manifest}.")
     display_name = browser_metadata.get("brave_browser_displayName")
+    if browser not in {"brave", "camoufox"}:
+        raise ValueError("Browser must be brave or camoufox.")
+    if defer_browser:
+        # An automated task on a paused profile only needs the account metadata.
+        return Profile(entry.name, entry, None, enabled, tuple(tags), settings,
+                       manifest_path=manifest if manifest.exists() else None)
+    if browser == "camoufox":
+        # Firefox data must never share Brave's Chromium user-data directory.
+        # Account identity and platform settings still come from profile.toml.
+        data_root = entry / "camoufox"
+        if data_root.is_symlink() or (data_root.exists() and not data_root.is_dir()):
+            raise ValueError(f"Camoufox data must be a directory and not symlinked: {data_root}")
+        return Profile(entry.name, data_root, None, enabled, tuple(tags), settings,
+                       None, manifest if initialize or manifest.exists() else None)
     if display_name is not None:
         if not isinstance(display_name, str) or not display_name.strip():
             raise ValueError(f"profile.brave_browser_displayName must be a nonempty string in {manifest}.")
@@ -90,7 +105,8 @@ def load_profile(entry: Path, *, native: bool = False, initialize: bool = False)
                    display_name, manifest if initialize or manifest.exists() else None)
 
 
-def discover_profiles(directory: str | Path, layout: str = "auto") -> list[Profile]:
+def discover_profiles(directory: str | Path, layout: str = "auto", *, browser: str = "brave",
+                      defer_browser_for=()) -> list[Profile]:
     if layout not in {"auto", "native", "isolated"}:
         raise ValueError("Invalid layout. Use auto, native, or isolated.")
     root = Path(directory).expanduser().resolve(strict=True)
@@ -106,7 +122,8 @@ def discover_profiles(directory: str | Path, layout: str = "auto") -> list[Profi
         (1, int(part)) if part.isdigit() else (0, part.casefold())
         for part in re.split(r"(\d+)", entry.name)
     ])
-    profiles = [load_profile(entry, native=native) for entry in folders]
+    profiles = [load_profile(entry, native=native, browser=browser, defer_browser=entry.name in defer_browser_for)
+                for entry in folders]
     if not profiles:
         raise ValueError(f"No profiles found in {root}. Create a subdirectory for each profile first.")
     return profiles

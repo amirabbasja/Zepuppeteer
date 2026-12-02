@@ -14,11 +14,13 @@ from zepuppeteer.models import NeedsAttention, Profile, Step, TaskResult, Workfl
 from zepuppeteer.runner import run_profiles, run_workflow
 from zepuppeteer.state import StateStore
 from zepuppeteer.tasks.openProfile import openProfile
+from zepuppeteer.tasks.createProfile import createProfile
 from zepuppeteer.workflows import load_workflow
 
 
 class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch("zepuppeteer.camoufox_browser._options", side_effect=lambda **options: options))
         temporary = tempfile.TemporaryDirectory(prefix="zepuppeteer-launch-vpn-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -27,21 +29,21 @@ class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
         self.manifest = self.folder / "profile.toml"
         self.manifest.write_text('[profile]\nuse_vpn=true\n')
         self.profile = Profile("account", self.folder / "src", manifest_path=self.manifest)
-        self.route = SimpleNamespace(check_connection=AsyncMock(return_value=10), browser_args=[])
+        self.route = SimpleNamespace(check_connection=AsyncMock(return_value=10), browser_args=[], protocol="wireguard")
         self.events = []
         self.browser = SimpleNamespace(
             close=AsyncMock(side_effect=lambda: self.events.append("browser closed")),
             add_init_script=AsyncMock(), pages=[],
             tracing=SimpleNamespace(start=AsyncMock(), stop=AsyncMock()))
         self.launch = AsyncMock(return_value=self.browser)
-        self.playwright = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=self.launch))
+        self.playwright = SimpleNamespace(firefox=SimpleNamespace(launch_persistent_context=self.launch))
         self.state = StateStore(self.root / "state.sqlite")
         self.addCleanup(self.state.connection.close)
         self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(patch("zepuppeteer.runner.notify_attention", AsyncMock()))
 
     @asynccontextmanager
-    async def network(self, profile, executable, *, platforms=None):
+    async def network(self, profile, executable, *, platforms=None, browser_args=None):
         self.events.append("VPN connected")
         self.platforms = platforms
         try:
@@ -52,7 +54,7 @@ class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
     async def workflow(self, task):
         return await run_workflow(self.playwright, [self.profile], "/brave",
             Workflow("test", (Step("work", "colab.work"),)), {"colab.work": task},
-            self.state, self.root / "artifacts", headless=True, trace=False)
+            self.state, self.root / "artifacts", trace=False)
 
     async def test_workflow_uses_namespace_wrapper_and_closes_browser_before_vpn(self):
         async def task(ctx):
@@ -64,7 +66,7 @@ class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "success")
         self.assertEqual(self.platforms, {"colab"})
         self.assertEqual(self.launch.call_args.kwargs["executable_path"], "/private/vpn-wrapper")
-        self.assertTrue(self.launch.call_args.kwargs["chromium_sandbox"])
+        self.assertNotIn("chromium_sandbox", self.launch.call_args.kwargs)
         self.assertEqual(self.events, ["VPN connected", "browser closed", "VPN closed"])
 
     async def test_each_colab_workflow_holds_platform_vpn_for_entire_browser_session(self):
@@ -73,7 +75,7 @@ class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
             '[profile.vpn]\nvpn_protocol="v2ray"\nv2ray_link="fixture"\n')
 
         @contextmanager
-        def wrapper(executable, route):
+        def wrapper(executable, route, *, browser_args=None):
             self.assertEqual(route.profile, self.profile)
             self.assertEqual(route.protocol, "v2ray")
             self.assertEqual(self.events, ["VPN connected"])
@@ -84,7 +86,7 @@ class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.events, ["VPN connected"])
             return TaskResult()
 
-        for name in ("colab", "colab_runtime_keep_alive", "colab_stop_runtime"):
+        for name in ("colab_driver", "colab_driver_runtime_keep_alive", "colab_driver_stop_runtime"):
             with self.subTest(workflow=name):
                 self.events.clear()
                 self.launch.reset_mock()
@@ -97,7 +99,7 @@ class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
                     result = await run_workflow(
                         self.playwright, [self.profile], "/brave", workflow,
                         {step.task: task for step in workflow.steps}, self.state,
-                        self.root / "artifacts", headless=True, trace=False)
+                        self.root / "artifacts", trace=False)
                 self.assertEqual(result.status, "success")
                 start.assert_awaited_once()
                 close.assert_awaited_once()
@@ -143,7 +145,7 @@ class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
             return {"success": True, "error": ""}
         self.browser.on = lambda *_: None
         with patch("zepuppeteer.runner.profile_network", self.network):
-            await run_profiles(self.playwright, [self.profile], "/brave", task, headless=True)
+            await run_profiles(self.playwright, [self.profile], "/brave", task)
         self.assertEqual(self.events, ["VPN connected", "browser closed", "VPN closed"])
         self.assertEqual(self.launch.call_args.kwargs["executable_path"], "/private/vpn-wrapper")
 
@@ -159,6 +161,23 @@ class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
                 patch("zepuppeteer.tasks.openProfile.asyncio.create_subprocess_exec", AsyncMock(return_value=process)) as spawn:
             await openProfile("account", profiles_dir=self.root)
         self.assertEqual(spawn.call_args.args[0], "/private/vpn-wrapper")
+        self.assertEqual(self.events, ["VPN connected", "browser closed", "VPN closed"])
+
+    async def test_profile_creation_uses_native_browser_with_vpn(self):
+        async def closed():
+            self.events.append("browser closed")
+            return 0
+
+        process = SimpleNamespace(wait=AsyncMock(side_effect=closed))
+        with patch("zepuppeteer.tasks.openProfile.profile_network", self.network), \
+                patch("zepuppeteer.tasks.createProfile.find_brave", return_value="/brave"), \
+                patch("zepuppeteer.tasks.createProfile.os.getuid", return_value=1000), \
+                patch.dict("os.environ", {"DISPLAY": ":0"}), \
+                patch("zepuppeteer.tasks.openProfile.asyncio.create_subprocess_exec", AsyncMock(return_value=process)) as spawn:
+            result = await createProfile("account", profiles_dir=self.root)
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(spawn.call_args.args[0], "/private/vpn-wrapper")
+        self.assertNotIn("--enable-automation", spawn.call_args.args)
         self.assertEqual(self.events, ["VPN connected", "browser closed", "VPN closed"])
 
     async def test_running_browser_root_is_rejected_before_allocating_tunnel(self):
@@ -210,7 +229,7 @@ class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 self.events.append("VPN closed")
         @contextmanager
-        def wrapper(executable, route):
+        def wrapper(executable, route, *, browser_args=None):
             self.events.append("wrapper created")
             try:
                 yield "/private/vpn-wrapper"

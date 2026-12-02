@@ -8,7 +8,7 @@
     "schemes": {
         "standard": {
             "tasks": {
-                "colab.start_runtime": {
+                "colab_driver.start_runtime": {
                     "type": "daily",
                     "at": "09:00",
                     "timeout_seconds": 1200
@@ -21,15 +21,17 @@
                 "weekly_kaggle": {
                     "workflow": "kaggle",
                     "type": "weekly",
-                    "days": ["monday"],
-                    "at": "12:00"
+                    "start_day": "monday",
+                    "start_time": "12:00",
+                    "stop_day": "monday",
+                    "stop_time": "13:00"
                 }
             }
         },
         "light": {
             "timezone": "Europe/London",
             "tasks": {
-                "colab.start_runtime": {
+                "colab_driver.start_runtime": {
                     "type": "interval",
                     "every_hours": 24,
                     "timeout_seconds": 1200
@@ -44,7 +46,7 @@
         "account-2": {
             "scheme": "standard",
             "overrides": {
-                "colab.start_runtime": {
+                "colab_driver.start_runtime": {
                     "at": "18:00"
                 },
                 "kaggle.open_notebook": {

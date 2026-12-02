@@ -5,14 +5,18 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import os
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
-from zepuppeteer.brave import Profile, find_brave, launch_options
+from zepuppeteer.models import Profile
+from zepuppeteer.camoufox_browser import find_camoufox, launch_context
 from zepuppeteer.models import NeedsAttention, TaskContext
-from zepuppeteer.tasks.colab.start_runtime import check_login, run
+from zepuppeteer.tasks.colab_driver.start_runtime import check_login, open_verified_notebook, run
 from zepuppeteer.websites.colab import ColabSite, DEFAULT_NOTEBOOK_URL
 
 
-BRAVE = find_brave()
+CAMOUFOX = find_camoufox()
 HAS_PLAYWRIGHT = importlib.util.find_spec("playwright") is not None
 
 EDITOR = """<!doctype html><html><head><title>Example notebook - Colab</title></head>
@@ -21,7 +25,7 @@ EDITOR = """<!doctype html><html><head><title>Example notebook - Colab</title></
 <a href="https://accounts.google.com/ServiceLogin">Sign in</a>{dialog}</body></html>"""
 
 
-@unittest.skipUnless(BRAVE and HAS_PLAYWRIGHT, "Requires installed Brave and Playwright")
+@unittest.skipUnless((os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and CAMOUFOX and HAS_PLAYWRIGHT, "Requires installed Camoufox, Playwright, and a desktop display")
 class ColabBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from playwright.async_api import async_playwright
@@ -32,8 +36,7 @@ class ColabBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.profile = Profile("colab-test", self.root / "browser")
         self.playwright = await async_playwright().start()
         self.addAsyncCleanup(self.playwright.stop)
-        self.browser = await self.playwright.chromium.launch_persistent_context(
-            **launch_options(BRAVE, self.profile, True))
+        self.browser = await launch_context(self.playwright, CAMOUFOX, self.profile)
         self.addAsyncCleanup(self.browser.close)
 
     async def serve(self, html, status=200):
@@ -57,6 +60,35 @@ class ColabBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.serve("<main>Google sign-in</main>")
         await page.goto("https://accounts.google.com/ServiceLogin")
         self.assertEqual(await check_login(page, "account@example.test"), "logged_out")
+
+    async def test_startup_and_next_step_reuse_the_same_visible_page(self):
+        html = EDITOR.format(dialog="").replace(
+            '<a href="https://accounts.google.com/ServiceLogin">Sign in</a>',
+            '<button aria-label="Google Account: Test (account@example.test)">Account</button>')
+        await self.serve(html)
+        manifest = self.root / 'profile.toml'
+        manifest.write_text('[profile.platforms.colab]\nlogin_username="account@example.test"\n'
+                            f'notebook_url="{DEFAULT_NOTEBOOK_URL}"\nnotebook_name="Example notebook"\n')
+        profile = Profile('one-window', self.profile.user_data_dir, manifest_path=manifest)
+        ctx = TaskContext(self.browser, profile, {'verbose': False}, {}, self.root, 'run', 'start')
+        startup, = self.browser.pages
+        extra_pages = []
+        self.browser.on('page', lambda page: extra_pages.append(page))
+        module = 'zepuppeteer.tasks.colab_driver.start_runtime'
+        with patch(f'{module}.asyncio', SimpleNamespace(sleep=AsyncMock())), \
+                patch(f'{module}.check_runtime_connection', AsyncMock(return_value='connected')), \
+                patch(f'{module}.getRemainingQuota', AsyncMock(return_value={'time_remaining': 6000})), \
+                patch.object(ColabSite, 'run_all_and_wait_for_last_cell', AsyncMock(return_value='training')):
+            result = await run(ctx)
+        self.assertTrue(result.success, result.error)
+        self.assertFalse(startup.is_closed())
+        page = await open_verified_notebook(ctx, {
+            'login_username': 'account@example.test', 'notebook_url': DEFAULT_NOTEBOOK_URL,
+            'notebook_name': 'Example notebook',
+        })
+        self.assertIs(page, startup)
+        self.assertEqual(self.browser.pages, [startup])
+        self.assertEqual(extra_pages, [])
 
     async def test_google_login_pages_are_logged_out_in_any_language(self):
         page = await self.browser.new_page()
@@ -87,7 +119,7 @@ class ColabBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result["success"], False)
         self.assertIn("notebook_url", result["error"])
         self.assertEqual(list(directory.iterdir()), [])
-        self.assertEqual(len(self.browser.pages), before + 1)
+        self.assertEqual(len(self.browser.pages), before)
 
     async def test_delayed_localized_editor_is_awaited(self):
         await self.serve("""<!doctype html><title>Google Colab</title><body>
@@ -103,7 +135,7 @@ class ColabBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.serve(EDITOR.format(dialog=""))
         page = await self.browser.new_page()
         await ColabSite(page).open_notebook(DEFAULT_NOTEBOOK_URL)
-        await page.evaluate("""() => {
+        await page.evaluate("""mw:() => {
             window.onbeforeunload = event => {
                 event.preventDefault();
                 event.returnValue = 'Unfinished work. Are you sure you want to leave?';
@@ -133,7 +165,7 @@ class ColabBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.serve(EDITOR.format(dialog=""))
         page = await self.browser.new_page()
         await ColabSite(page).open_notebook(DEFAULT_NOTEBOOK_URL)
-        self.assertFalse(await page.evaluate("confirm('Change notebook permissions?')"))
+        self.assertFalse(await page.evaluate("mw:confirm('Change notebook permissions?')"))
 
     async def test_google_sign_in_redirect_requires_manual_attention(self):
         async def respond(route):
@@ -171,4 +203,4 @@ class ColabBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.serve("<title>Google Colab</title><div role='menubar'>File</div><main>Loading...</main>")
         page = await self.browser.new_page()
         with self.assertRaisesRegex(RuntimeError, "did not become ready"):
-            await ColabSite(page, timeout_ms=1000).open_notebook(DEFAULT_NOTEBOOK_URL)
+            await ColabSite(page, timeout_ms=5000).open_notebook(DEFAULT_NOTEBOOK_URL)

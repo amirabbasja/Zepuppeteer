@@ -8,14 +8,15 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+import os
 from unittest.mock import AsyncMock, Mock, patch
 
-from zepuppeteer.brave import find_brave, launch_options
+from zepuppeteer.camoufox_browser import find_camoufox, launch_context
 from zepuppeteer.models import NeedsAttention, Profile
-from zepuppeteer.tasks.colab.start_runtime import getRemainingQuota
+from zepuppeteer.tasks.colab_driver.start_runtime import getRemainingQuota
 
 
-BRAVE = find_brave()
+CAMOUFOX = find_camoufox()
 SAMPLE = (
     "You are not subscribed. Learn more\n"
     "You currently have zero compute units available. Resources offered free of charge "
@@ -26,7 +27,7 @@ READY = (
     "You currently have 12.5 compute units available.\n"
     "At your current usage level, this runtime may last up to 2 hours."
 )
-MODULE = "zepuppeteer.tasks.colab.start_runtime"
+MODULE = "zepuppeteer.tasks.colab_driver.start_runtime"
 
 
 class QuotaLoadingTests(unittest.IsolatedAsyncioTestCase):
@@ -104,7 +105,7 @@ class QuotaLoadingTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(self.elapsed, 120)
 
 
-@unittest.skipUnless(BRAVE and importlib.util.find_spec("playwright"), "Requires Brave and Playwright")
+@unittest.skipUnless((os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and CAMOUFOX and importlib.util.find_spec("playwright"), "Requires Camoufox, Playwright, and a desktop display")
 class ColabQuotaTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from playwright.async_api import async_playwright
@@ -113,8 +114,7 @@ class ColabQuotaTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(temporary.cleanup)
         self.playwright = await async_playwright().start()
         self.addAsyncCleanup(self.playwright.stop)
-        self.browser = await self.playwright.chromium.launch_persistent_context(
-            **launch_options(BRAVE, Profile("quota-test", Path(temporary.name) / "browser"), True))
+        self.browser = await launch_context(self.playwright, CAMOUFOX, Profile("quota-test", Path(temporary.name) / "browser"))
         self.addAsyncCleanup(self.browser.close)
         self.page = await self.browser.new_page()
         # Exercise real menus and polling without keepAlive's human pauses.
@@ -145,7 +145,7 @@ class ColabQuotaTests(unittest.IsolatedAsyncioTestCase):
         ''')
         paragraphs = "".join(f"<p>{escape(line)}</p>" for line in text.splitlines())
         await self.page.locator('#contents').evaluate("(node, html) => node.innerHTML=html", paragraphs)
-        await self.page.evaluate("delay => window.contentDelay=delay", delay_ms)
+        await self.page.evaluate("mw:delay => window.contentDelay=delay", delay_ms)
 
     def assert_estimate(self, result, seconds, before, after):
         self.assertEqual(set(result), {
@@ -168,7 +168,7 @@ class ColabQuotaTests(unittest.IsolatedAsyncioTestCase):
         after = datetime.now(timezone.utc)
         self.assertEqual(result["remaining_quota"], 6000)
         self.assert_estimate(result, 6000, before, after)
-        self.assertEqual(await self.page.evaluate("window.actions"), ["options", "resources"])
+        self.assertEqual(await self.page.evaluate("mw:window.actions"), ["options", "resources"])
         self.assertTrue(await self.page.locator('#panel').is_visible())
 
     async def test_duration_units_ignore_compute_unit_balance(self):

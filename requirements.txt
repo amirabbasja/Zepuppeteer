@@ -1,0 +1,6 @@
+# Keep these dependencies in sync with pyproject.toml.
+# For screenshot-only Colab tasks, also install the optional extra: pip install -e '.[human]'.
+cryptography>=50.0.2
+camoufox>=0.5.9,<0.6
+playwright>=1.58,<1.63
+tomli>=2,<3; python_version < '3.11'

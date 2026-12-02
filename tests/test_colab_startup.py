@@ -9,10 +9,10 @@ from unittest.mock import AsyncMock, patch
 from task_result_assertions import assert_task_failure
 
 from zepuppeteer.models import NeedsAttention, Profile, TaskContext
-from zepuppeteer.tasks.colab.start_runtime import run
+from zepuppeteer.tasks.colab_driver.start_runtime import run
 
 
-MODULE = "zepuppeteer.tasks.colab.start_runtime"
+MODULE = "zepuppeteer.tasks.colab_driver.start_runtime"
 
 
 class ColabStartupTests(unittest.IsolatedAsyncioTestCase):
@@ -31,9 +31,9 @@ class ColabStartupTests(unittest.IsolatedAsyncioTestCase):
             title=AsyncMock(return_value="test.ipynb - Colab"),
             close=AsyncMock(), get_by_role=lambda *args, **kwargs: self.controls,
         )
-        browser = SimpleNamespace(new_page=AsyncMock(return_value=self.page))
+        browser = SimpleNamespace(pages=[], new_page=AsyncMock(return_value=self.page))
         self.ctx = TaskContext(browser, Profile("test", root / "browser", manifest_path=manifest),
-                               {"verbose": False}, {}, root, "test", "colab.start_runtime")
+                               {"verbose": False}, {}, root, "test", "colab_driver.start_runtime")
         self.site = SimpleNamespace(
             open_notebook=AsyncMock(),
             run_all_and_wait_for_last_cell=AsyncMock(return_value="main-job"),
@@ -63,7 +63,7 @@ class ColabStartupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result["success"], True)
         self.quota.assert_awaited_once_with(self.page)
         self.site.run_all_and_wait_for_last_cell.assert_awaited_once_with(timeout_seconds=300)
-        self.page.close.assert_awaited_once()
+        self.page.close.assert_not_awaited()
 
     async def test_connected_runtime_checks_quota_without_requesting_startup(self):
         self.runtime.side_effect = ["connected"]

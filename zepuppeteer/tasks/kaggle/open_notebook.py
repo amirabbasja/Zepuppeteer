@@ -6,8 +6,8 @@ import time
 from urllib.parse import urljoin, urlsplit
 
 from ...config import read_toml
-from ...models import NeedsAttention, TaskContext, TaskResult, task_result
-from ...websites.kaggle import KAGGLE_HOSTS, KaggleSite, validate_notebook_url
+from ...models import NeedsAttention, SignInRequired, TaskContext, TaskResult, task_result
+from ...websites.kaggle import KAGGLE_HOSTS, KaggleSite, is_sign_in_page, validate_notebook_url
 
 
 async def check_login(page, expected_username: str, timeout=15) -> str:
@@ -25,9 +25,10 @@ async def check_login(page, expected_username: str, timeout=15) -> str:
     try:
         while time.monotonic() < deadline:
             url = urlsplit(page.url)
-            if (url.hostname in {"accounts.google.com", "consent.google.com"}
-                    or (url.hostname in KAGGLE_HOSTS and url.path.startswith("/account/"))):
+            if is_sign_in_page(url):
                 return "logged_out"
+            if url.hostname == "consent.google.com" or (url.hostname in KAGGLE_HOSTS and url.path.startswith("/account/")):
+                return "unknown"
             if await sign_in.is_visible():
                 return "logged_out"
             if await profile_link.is_visible():
@@ -114,7 +115,8 @@ async def run(ctx: TaskContext) -> TaskResult:
     await KaggleSite(page).open_notebook(notebook_url)
     login_status = await check_login(page, expected_username)
     if login_status != "logged_in":
-        raise NeedsAttention(f"Profile '{ctx.profile.name}': Kaggle login check returned {login_status}.")
+        error = SignInRequired if login_status == "logged_out" else NeedsAttention
+        raise error(f"Profile '{ctx.profile.name}': Kaggle login check returned {login_status}.")
 
     notebook_name = re.sub(r"\s+(?:\||-)\s+Kaggle$", "", await page.title()).strip()
     if notebook_name != expected_notebook_name.strip():

@@ -14,7 +14,7 @@ from zepuppeteer.notifications import notify_attention, notify_scheduler_event
 
 class TelegramNotificationTests(unittest.IsolatedAsyncioTestCase):
     async def test_scheduler_events_include_task_profile_result_and_exact_error(self):
-        for event in ("task_start", "Task_finish", "task_errors"):
+        for event in ("task_start", "Task_finish", "task_errors", "workflow_unfinished"):
             with self.subTest(event=event), \
                     patch("zepuppeteer.notifications.urlopen", return_value=self.successful_response()) as request:
                 self.assertTrue(await notify_scheduler_event(self.profile, "morning_colab", event,
@@ -24,6 +24,8 @@ class TelegramNotificationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Task: morning_colab", message)
             self.assertIn("Success: false", message)
             self.assertIn("Error: Complete MFA.", message)
+            if event == "workflow_unfinished":
+                self.assertIn("Workflow could not finalize properly", message)
 
     async def test_scheduler_delivery_failure_is_best_effort_without_exposing_credentials(self):
         with patch("zepuppeteer.notifications.urlopen", side_effect=TimeoutError("test-secret")), \

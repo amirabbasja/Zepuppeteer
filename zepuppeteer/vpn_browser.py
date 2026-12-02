@@ -1,6 +1,6 @@
-"""Launch Brave inside a VPN namespace while retaining Playwright's pipe transport.
+"""Launch browsers inside a VPN namespace with Playwright's pipe transport.
 
-Sudo closes inherited descriptors, including Chromium's debugging fds 3 and 4.
+Sudo closes inherited descriptors, including Chromium/Firefox debugging fds 3 and 4.
 The unprivileged supervisor relays those bytes through private FIFOs; the helper
 opens the browser ends only after the namespace prefix has dropped privileges.
 """
@@ -34,7 +34,7 @@ def _namespace_id(path):
 
 
 @contextmanager
-def vpn_executable(executable, route):
+def vpn_executable(executable, route, *, browser_args=None):
     """Yield a browser executable wrapper for the lifetime of one VPN session."""
     if os.geteuid() == 0:
         raise RuntimeError("Run the VPN browser as your normal desktop user, not root.")
@@ -44,10 +44,11 @@ def vpn_executable(executable, route):
         config = directory / "launch.json"
         _write_private(config, {
             "executable": str(executable), "prefix": list(route.prefix),
-            "browser_args": list(route.browser_args), "uid": os.getuid(), "gid": os.getgid(),
+            "browser_args": list(route.browser_args if browser_args is None else browser_args),
+            "uid": os.getuid(), "gid": os.getgid(),
             "namespace_id": _namespace_id(route.namespace_path),
         })
-        wrapper = directory / "brave-vpn"
+        wrapper = directory / "browser-vpn"
         # Python paths and arguments are literals, never interpolated into a shell.
         wrapper.write_text(
             f"#!{sys.executable}\nimport runpy, sys\n"
@@ -62,11 +63,11 @@ def _child(config_path, arguments):
     if (os.getuid() != config["uid"] or os.geteuid() != config["uid"]
             or os.getgid() != config["gid"] or os.getegid() != config["gid"]
             or config["uid"] == 0):
-        raise RuntimeError("VPN browser privilege drop failed; refusing to start Brave.")
+        raise RuntimeError("VPN browser privilege drop failed; refusing to start the browser.")
     # Verify the kernel namespace after the launch prefix has run. A failed or
     # incorrect prefix must never start a browser with the host's direct route.
     if _namespace_id("/proc/self/ns/net") != config["namespace_id"]:
-        raise RuntimeError("VPN browser network namespace mismatch; refusing to start Brave.")
+        raise RuntimeError("VPN browser network namespace mismatch; refusing to start the browser.")
     # Give the user's browser a distinct process group that the supervisor can
     # terminate without attempting to signal any privileged sudo monitor.
     if os.getpgrp() != os.getpid():
@@ -74,7 +75,7 @@ def _child(config_path, arguments):
     _write_private(config["pid_file"], {"pid": os.getpid()})
     if config["pipe"]:
         import fcntl
-        # A parent that has already closed its CDP input must yield EOF, not
+        # A parent that has already closed its Playwright input must yield EOF, not
         # leave this helper blocked waiting for a FIFO writer during shutdown.
         source = os.open(config["input_fifo"], os.O_RDONLY | os.O_NONBLOCK)
         os.set_blocking(source, True)
@@ -125,7 +126,7 @@ def _exit_status(code):
 
 
 def _supervise(config_path, arguments):
-    pipe = "--remote-debugging-pipe" in arguments
+    pipe = "--remote-debugging-pipe" in arguments or "-juggler-pipe" in arguments
     if pipe:
         # Fail before creating files that might accidentally occupy absent 3/4.
         for descriptor in (3, 4):
@@ -142,7 +143,7 @@ def _supervise(config_path, arguments):
             os.mkfifo(config["input_fifo"], 0o600)
             os.mkfifo(config["output_fifo"], 0o600)
             # RDWR opens cannot deadlock while sudo/helper starts. The input
-            # endpoint is closed on Playwright EOF to deliver EOF to Chromium.
+            # endpoint is closed on Playwright EOF to deliver EOF to the browser.
             fifo_in = os.open(config["input_fifo"], os.O_RDWR | os.O_NONBLOCK)
             fifo_out = os.open(config["output_fifo"], os.O_RDWR | os.O_NONBLOCK)
             os.set_blocking(3, False)
@@ -170,7 +171,7 @@ def _supervise(config_path, arguments):
                 now = time.monotonic()
                 child_pid = child_pid or _browser_pid(pid_file)
                 if not child_pid and now - started > _START_TIMEOUT:
-                    raise RuntimeError("Timed out starting Brave in the VPN namespace.")
+                    raise RuntimeError("Timed out starting the browser in the VPN namespace.")
                 if received and not signalled and child_pid:
                     _signal_browser(child_pid, received[0])
                     stop_at = now + _STOP_TIMEOUT

@@ -13,17 +13,17 @@ from unittest.mock import AsyncMock, patch
 from task_result_assertions import assert_task_failure
 
 from zepuppeteer.models import NeedsAttention, Profile, TaskContext
-from zepuppeteer.tasks.colab.start_runtime import run as start_runtime
-from zepuppeteer.tasks.colab.runtime_keep_alive import run as runtime_keep_alive
-from zepuppeteer.tasks.colab.stop_runtime import run as stop_runtime
+from zepuppeteer.tasks.colab_driver.start_runtime import run as start_runtime
+from zepuppeteer.tasks.colab_driver.runtime_keep_alive import run as runtime_keep_alive
+from zepuppeteer.tasks.colab_driver.stop_runtime import run as stop_runtime
 
 
-MODULE = "zepuppeteer.tasks.colab.start_runtime"
+MODULE = "zepuppeteer.tasks.colab_driver.start_runtime"
 
 
 class ColabVPNTests(unittest.IsolatedAsyncioTestCase):
     task = staticmethod(start_runtime)
-    task_name = "colab.start_runtime"
+    task_name = "colab_driver.start_runtime"
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="zepuppeteer-colab-vpn-")
@@ -32,7 +32,7 @@ class ColabVPNTests(unittest.IsolatedAsyncioTestCase):
         self.manifest = self.root / "profile.toml"
         self.write_manifest("true")
         self.page = SimpleNamespace(url="https://colab.research.google.com/drive/test")
-        self.browser = SimpleNamespace(new_page=AsyncMock(return_value=self.page))
+        self.browser = SimpleNamespace(pages=[], new_page=AsyncMock(return_value=self.page))
         self.ctx = TaskContext(self.browser, Profile("acc-5", self.root / "src", manifest_path=self.manifest),
                                {"verbose": False}, {}, self.root, "run", self.task_name)
         self.vpn = AsyncMock(return_value=12.5)
@@ -121,9 +121,9 @@ class ColabVPNTests(unittest.IsolatedAsyncioTestCase):
 
 class ColabKeepAliveVPNTests(ColabVPNTests):
     task = staticmethod(runtime_keep_alive)
-    task_name = "colab.runtime_keep_alive"
+    task_name = "colab_driver.runtime_keep_alive"
 
 
 class ColabStopRuntimeVPNTests(ColabVPNTests):
     task = staticmethod(stop_runtime)
-    task_name = "colab.stop_runtime"
+    task_name = "colab_driver.stop_runtime"

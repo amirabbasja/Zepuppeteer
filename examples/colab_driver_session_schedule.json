@@ -1,0 +1,22 @@
+{
+    "timezone": "UTC",
+    "schemes": {
+        "colab_driver_session": {
+            "tasks": {
+                "two_hour_colab": {
+                    "workflow": "colab_driver_session",
+                    "params": {
+                        "keep_alive_every_minutes": [13, 20],
+                        "task_number": "random"
+                    },
+                    "type": "daily",
+                    "start_time": "09:00",
+                    "stop_time": "11:00"
+                }
+            }
+        }
+    },
+    "profiles": {
+        "acc-5": {"scheme": "colab_driver_session"}
+    }
+}

@@ -117,7 +117,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_listener_context_cancels_worker_and_once_mode_does_not_read_credentials(self):
         entered, closed = asyncio.Event(), asyncio.Event()
-        async def worker(*args):
+        async def worker(*args, **kwargs):
             entered.set()
             try:
                 await asyncio.Event().wait()

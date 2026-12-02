@@ -1,4 +1,6 @@
-# Copy to profiles/<account>/profile.toml; create src/ alongside it.
+# Copy to profiles/<account>/profile.toml.
+# Driver and human Colab tasks share camoufox/; src/ can hold a notebook reference.
+# Initialize Colab logins: python -m zepuppeteer createProfile <account> --browser camoufox
 enabled = true
 tags = ["reports", "team-a"]
 # If src/ contains multiple browser profiles, select one explicitly:
@@ -12,6 +14,17 @@ base_url = "https://example.com"
 
 [settings.colab]
 notebook_url = "https://colab.research.google.com/notebooks/intro.ipynb"
+
+# Both colab_driver and colab_human use the same Colab account settings:
+# [profile.platforms.colab]
+# login_username = "your-google-account@example.com" # Required by driver mode; optional in human mode.
+# notebook_url = "https://colab.research.google.com/drive/YOUR_NOTEBOOK_ID"
+# notebook_name = "Your Notebook"
+# auto_connect = true
+# Optional override for button crops (default: zepuppeteer/tasks/colab_human/src):
+# ocr_templates_dir = "/absolute/path/to/your/button-images"
+# ocr_image_threshold = 0.94
+# ocr_image_scales = [1.0]
 
 # Uncomment one VPN configuration to use: python -m zepuppeteer vpnCheck <account>
 # Paths are relative to this profile.toml. WireGuard checks require Linux.

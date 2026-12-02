@@ -1,0 +1,29 @@
+name = "colab_human_session"
+on_profile_failure = "continue"
+
+[parameters]
+keep_alive_every_minutes = [15, 15]
+task_number = { default = "random", choices = [1, 2, "random"] }
+
+[[steps]]
+id = "start"
+task = "colab_human.start_runtime"
+timeout_seconds = 1200
+
+[[steps]]
+id = "keep_alive"
+task = "colab_human.runtime_keep_alive"
+input_from = "start"
+timeout_seconds = 691200
+wait_until_stop = true
+
+[steps.params]
+every_minutes = { parameter = "keep_alive_every_minutes" }
+task_number = { parameter = "task_number" }
+
+[[steps]]
+id = "stop"
+task = "colab_human.stop_runtime"
+input_from = "keep_alive"
+timeout_seconds = 900
+always_run = true

@@ -7,21 +7,23 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+import os
 from unittest.mock import AsyncMock, patch
 
 from task_result_assertions import assert_task_failure
 
-from zepuppeteer.brave import find_brave, launch_options
+from zepuppeteer.camoufox_browser import find_camoufox, launch_context
+from camoufox_fixtures import record_actions
 from zepuppeteer.models import NeedsAttention, Profile, TaskContext
-from zepuppeteer.tasks.colab.start_runtime import check_runtime_connection, run
-from zepuppeteer.tasks.colab.runtime_keep_alive import run as keep_alive_runtime
+from zepuppeteer.tasks.colab_driver.start_runtime import check_runtime_connection, run
+from zepuppeteer.tasks.colab_driver.runtime_keep_alive import run as keep_alive_runtime
 
 
-BRAVE = find_brave()
+CAMOUFOX = find_camoufox()
 HAS_PLAYWRIGHT = importlib.util.find_spec("playwright") is not None
 
 
-@unittest.skipUnless(BRAVE and HAS_PLAYWRIGHT, "Requires installed Brave and Playwright")
+@unittest.skipUnless((os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and CAMOUFOX and HAS_PLAYWRIGHT, "Requires installed Camoufox, Playwright, and a desktop display")
 class ColabRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from playwright.async_api import async_playwright
@@ -31,8 +33,7 @@ class ColabRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(temporary.name)
         self.playwright = await async_playwright().start()
         self.addAsyncCleanup(self.playwright.stop)
-        self.browser = await self.playwright.chromium.launch_persistent_context(
-            **launch_options(BRAVE, Profile("runtime-test", self.root / "browser"), True))
+        self.browser = await launch_context(self.playwright, CAMOUFOX, Profile("runtime-test", self.root / "browser"))
         self.addAsyncCleanup(self.browser.close)
 
     async def test_runtime_states_in_shadow_toolbar(self):
@@ -75,7 +76,7 @@ class ColabRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_waits_for_runtime_that_is_already_connecting(self):
         page = await self.browser.new_page()
         await page.set_content('<colab-connect-button><button>Connecting...</button></colab-connect-button>')
-        await page.evaluate('''() => setTimeout(() => {
+        await page.evaluate('''mw:() => setTimeout(() => {
             document.querySelector('colab-connect-button').innerHTML =
                 '<button aria-label="Connected to Python 3 backend">Connected</button>';
         }, 50)''')
@@ -121,7 +122,7 @@ class ColabRuntimeTests(unittest.IsolatedAsyncioTestCase):
         ctx = await self.task_fixture('<button><span>RAM</span><span>Disk</span></button>')
         ctx = replace(ctx, params={"verbose": False, "task_number": 2})
         before = len(self.browser.pages)
-        with patch("zepuppeteer.tasks.colab.start_runtime.asyncio", SimpleNamespace(sleep=AsyncMock())), \
+        with patch("zepuppeteer.tasks.colab_driver.start_runtime.asyncio", SimpleNamespace(sleep=AsyncMock())), \
                 patch("zepuppeteer.websites.colab.ColabSite.run_all_and_wait_for_last_cell", AsyncMock()) as run_all:
             result = await keep_alive_runtime(ctx)
         self.assertIs(result["success"], True, result["error"])
@@ -132,13 +133,13 @@ class ColabRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_keep_alive_does_not_connect_a_disconnected_runtime(self):
         actions = []
-        await self.browser.expose_binding("recordConnectionAction", lambda source, action: actions.append(action))
+        await record_actions(self.browser, "recordConnectionAction", actions)
         ctx = await self.task_fixture(self.connection_controls())
 
         async def quick_check(page, timeout=15):
             return await check_runtime_connection(page, timeout=0.1)
 
-        with patch("zepuppeteer.tasks.colab.runtime_keep_alive.check_runtime_connection", side_effect=quick_check):
+        with patch("zepuppeteer.tasks.colab_driver.runtime_keep_alive.check_runtime_connection", side_effect=quick_check):
             await assert_task_failure(self, keep_alive_runtime(ctx), "requires an already working runtime")
         self.assertEqual(actions, [])
         self.assertFalse(self.browser.pages[-1].is_closed())
@@ -169,27 +170,27 @@ class ColabRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disconnected_task_connects_through_hosted_runtime_menu(self):
         actions = []
-        await self.browser.expose_binding("recordConnectionAction", lambda source, action: actions.append(action))
+        await record_actions(self.browser, "recordConnectionAction", actions)
         ctx = await self.task_fixture(self.connection_controls())
 
         async def quick_check(page, timeout=15):
             return await check_runtime_connection(page, timeout=0.1 if timeout == 15 else 2)
 
-        with patch("zepuppeteer.tasks.colab.start_runtime.check_runtime_connection", side_effect=quick_check):
+        with patch("zepuppeteer.tasks.colab_driver.start_runtime.check_runtime_connection", side_effect=quick_check):
             result = await run(ctx)
         self.assertEqual(result.status, "success")
         self.assertEqual(actions, ["options", "hosted", "options", "resources"])
 
     async def test_exhausted_quota_after_startup_does_not_run_cells(self):
         actions = []
-        await self.browser.expose_binding("recordConnectionAction", lambda source, action: actions.append(action))
+        await record_actions(self.browser, "recordConnectionAction", actions)
         ctx = await self.task_fixture(self.connection_controls(), quota_units=100, runtime_duration="0 seconds")
 
         async def quick_check(page, timeout=15):
             return await check_runtime_connection(page, timeout=0.1 if timeout == 15 else 2)
 
-        with patch("zepuppeteer.tasks.colab.start_runtime.check_runtime_connection", side_effect=quick_check), \
-                patch("zepuppeteer.tasks.colab.start_runtime.asyncio", SimpleNamespace(sleep=AsyncMock())):
+        with patch("zepuppeteer.tasks.colab_driver.start_runtime.check_runtime_connection", side_effect=quick_check), \
+                patch("zepuppeteer.tasks.colab_driver.start_runtime.asyncio", SimpleNamespace(sleep=AsyncMock())):
             await assert_task_failure(self, run(ctx), "no remaining Colab runtime quota")
         self.assertEqual(actions, ["options", "hosted", "options", "resources"])
         page = self.browser.pages[-1]
@@ -200,20 +201,20 @@ class ColabRuntimeTests(unittest.IsolatedAsyncioTestCase):
         ctx = await self.task_fixture(
             '<button><span>RAM</span><span>Disk</span></button>', quota_units=0,
             runtime_duration="4 hours 10 minutes")
-        with patch("zepuppeteer.tasks.colab.start_runtime.asyncio", SimpleNamespace(sleep=AsyncMock())):
+        with patch("zepuppeteer.tasks.colab_driver.start_runtime.asyncio", SimpleNamespace(sleep=AsyncMock())):
             result = await run(ctx)
         self.assertTrue(result.success, result.error)
         self.assertTrue(result.outputs["job_started"])
 
     async def test_connection_timeout_keeps_page_for_failure_evidence(self):
         actions = []
-        await self.browser.expose_binding("recordConnectionAction", lambda source, action: actions.append(action))
+        await record_actions(self.browser, "recordConnectionAction", actions)
         ctx = await self.task_fixture(self.connection_controls(connects=False))
 
         async def quick_check(page, timeout=15):
             return await check_runtime_connection(page, timeout=0.1)
 
-        with patch("zepuppeteer.tasks.colab.start_runtime.check_runtime_connection", side_effect=quick_check):
+        with patch("zepuppeteer.tasks.colab_driver.start_runtime.check_runtime_connection", side_effect=quick_check):
             await assert_task_failure(self, run(ctx), 'runtime is connecting')
         self.assertEqual(actions, ["options", "hosted"])
         page = self.browser.pages[-1]
@@ -233,7 +234,7 @@ class ColabRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 "host => { host.innerHTML = '<span>RAM</span><span>Disk</span>'; }")
             return await check_runtime_connection(page, timeout=1)
 
-        with patch("zepuppeteer.tasks.colab.start_runtime.check_runtime_connection", side_effect=progressing_check):
+        with patch("zepuppeteer.tasks.colab_driver.start_runtime.check_runtime_connection", side_effect=progressing_check):
             result = await run(ctx)
         self.assertEqual(result.status, "success")
         self.assertEqual(checks, 2)

@@ -29,12 +29,12 @@ NOW = datetime(2026, 11, 26, 10, tzinfo=UTC)
 
 
 class RecurrenceTests(unittest.TestCase):
-    def test_colab_session_example_loads_the_ordered_workflow(self):
-        jobs = load_schedule("examples/colab_session_schedule.json", [Profile("acc-5", Path("unused"))])
+    def test_colab_driver_session_example_loads_the_ordered_workflow(self):
+        jobs = load_schedule("examples/colab_driver_session_schedule.json", [Profile("acc-5", Path("unused"))])
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0].recurrence.type, "daily")
         self.assertEqual([step.task for step in jobs[0].workflow.steps], [
-            "colab.start_runtime", "colab.runtime_keep_alive", "colab.stop_runtime",
+            "colab_driver.start_runtime", "colab_driver.runtime_keep_alive", "colab_driver.stop_runtime",
         ])
 
     def test_daily_first_activation_and_subsequent_run(self):
@@ -93,6 +93,7 @@ class RecurrenceTests(unittest.TestCase):
 
 class ScheduleFixture:
     def setUp(self):
+        self.enterContext(patch("zepuppeteer.camoufox_browser._options", side_effect=lambda **options: options))
         self.telegram = AsyncMock(return_value=True)
         telegram_patch = patch("zepuppeteer.scheduler.notify_scheduler_event", self.telegram)
         telegram_patch.start()
@@ -229,7 +230,7 @@ class ScheduleConfigTests(ScheduleFixture, unittest.TestCase):
     def test_multiple_schemes_overrides_and_disabled_assignments(self):
         self.data["timezone"] = "Asia/Tehran"
         self.data["schemes"]["light"] = {"timezone": "Europe/London", "tasks": {
-            "colab.start_runtime": {"type": "daily", "at": "09:00", "timeout_seconds": 900}}}
+            "colab_driver.start_runtime": {"type": "daily", "at": "09:00", "timeout_seconds": 900}}}
         self.profiles += [Profile("three", self.root / "three"), Profile("four", self.root / "four", enabled=False)]
         self.data["profiles"].update({"three": {"scheme": "light"}, "four": {"scheme": "light"}})
         self.data["profiles"]["two"]["overrides"] = {"notebook": {"every_hours": 12, "params": {"key": "value"}}}
@@ -300,11 +301,74 @@ class ScheduleConfigTests(ScheduleFixture, unittest.TestCase):
 
     def test_workflow_reference_preserves_dependencies_and_retry_policy(self):
         self.data["schemes"]["standard"]["tasks"]["pipeline"] = {
-            "workflow": "demo", "type": "weekly", "days": ["MONDAY", "friday"], "at": "12:00"}
+            "workflow": "demo", "type": "weekly", "start_day": "MONDAY", "stop_day": "friday",
+            "start_time": "12:00", "stop_time": "17:00"}
         jobs = self.load()
         pipeline = next(job for job in jobs if job.id == "pipeline")
-        self.assertEqual(pipeline.recurrence.days, (0, 4))
+        self.assertEqual(pipeline.recurrence.days, (0,))
+        self.assertEqual(pipeline.recurrence.stop_day, 4)
         self.assertEqual(pipeline.workflow.steps[1].input_from, "demo.fill_form")
+
+    def test_workflow_params_merge_defaults_and_profile_overrides(self):
+        self.data["schemes"]["standard"]["tasks"]["notebook"] = {
+            "workflow": "colab_driver_session", "type": "daily", "start_time": "09:00", "stop_time": "11:40",
+            "params": {"keep_alive_every_minutes": [8, 15],
+                       "task_number": 2}}
+        self.data["profiles"]["two"]["overrides"] = {
+            "notebook": {"stop_time": "14:00", "params": {"task_number": "random"}}}
+        first, second = self.load()
+        self.assertEqual(first.workflow.steps[1].params,
+                         {"every_minutes": [8, 15], "task_number": 2})
+        self.assertEqual(second.workflow.steps[1].params,
+                         {"every_minutes": [8, 15], "task_number": "random"})
+        self.assertEqual(second.workflow.steps[1].input_from, "start")
+        self.assertEqual(second.workflow.steps[2].input_from, "keep_alive")
+        self.assertEqual(first.workflow.steps[1].timeout_seconds, 691200)
+        self.assertEqual(second.workflow.steps[1].timeout_seconds, 691200)
+        self.assertNotEqual(first.fingerprint, second.fingerprint)
+        # A fresh load without parameters still uses the original TOML defaults.
+        self.data["schemes"]["standard"]["tasks"]["notebook"].pop("params")
+        self.assertEqual(self.load()[0].workflow.steps[1].params,
+                         {"every_minutes": [15, 15], "task_number": "random"})
+
+    def test_workflow_params_reject_unknown_names_and_invalid_types(self):
+        definition = {"workflow": "colab_driver_session", "type": "daily", "start_time": "09:00", "stop_time": "11:40"}
+        for params, message in [(None, "JSON object"), ([], "JSON object"),
+                                ({"missing": 60}, "Unknown workflow parameters"),
+                                ({"keep_alive_for_minutes": 60}, "Unknown workflow parameters"),
+                                ({"stop_at_time": True}, "Unknown workflow parameters"),
+                                ({"stop_at_time": "25:00"}, "Unknown workflow parameters"),
+                                ({"stop_at_time": "2026-11-29T11:40:00"}, "Unknown workflow parameters"),
+                                ({"keep_alive_every_minutes": "10"}, "default's type"),
+                                ({"keep_alive_every_minutes": 10}, "default's type"),
+                                ({"keep_alive_tolerance_minutes": [0, 1]}, "Unknown workflow parameters"),
+                                ({"task_number": 6}, "must be one of"),
+                                ({"task_number": True}, "must be one of")]:
+            for profile_override in (False, True):
+                with self.subTest(params=params, profile_override=profile_override):
+                    self.data["schemes"]["standard"]["tasks"]["notebook"] = dict(definition)
+                    self.data["profiles"]["two"].pop("overrides", None)
+                    target = self.data["schemes"]["standard"]["tasks"]["notebook"]
+                    if profile_override:
+                        target = {}
+                        self.data["profiles"]["two"]["overrides"] = {"notebook": target}
+                    target["params"] = params
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.load()
+
+    def test_workflow_profile_params_preserve_other_scheme_parameters(self):
+        workflow_path = self.root / "parameterized.toml"
+        workflow_path.write_text('[parameters]\nfirst="default"\nsecond=1\n'
+                                 '[[steps]]\ntask="demo.fill_form"\n'
+                                 '[steps.params]\na={parameter="first"}\nb={parameter="second"}\n')
+        self.data["schemes"]["standard"]["tasks"]["notebook"] = {
+            "workflow": str(workflow_path), "type": "daily", "start_time": "09:00", "stop_time": "11:00",
+            "params": {"first": "scheme", "second": 2}}
+        self.data["profiles"]["two"]["overrides"] = {
+            "notebook": {"params": {"second": 3}}}
+        first, second = self.load()
+        self.assertEqual(first.workflow.steps[0].params, {"a": "scheme", "b": 2})
+        self.assertEqual(second.workflow.steps[0].params, {"a": "scheme", "b": 3})
 
     def test_invalid_task_fields_are_rejected(self):
         valid = deepcopy(self.data)
@@ -569,7 +633,7 @@ class SchedulerTests(ScheduleFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_failure_suspends_task_aliases_for_one_profile_until_restart(self):
         tasks = self.data["schemes"]["standard"]["tasks"]
-        tasks["independent"] = {"task": "colab.start_runtime", "type": "interval", "every_hours": 6}
+        tasks["independent"] = {"task": "colab_driver.start_runtime", "type": "interval", "every_hours": 6}
         tasks["alias"] = {"task": "kaggle.open_notebook", "type": "interval", "every_hours": 6}
         jobs = self.load()
         current, scans, seen = NOW, 0, []
@@ -607,15 +671,15 @@ class SchedulerTests(ScheduleFixture, unittest.IsolatedAsyncioTestCase):
     async def test_failed_workflow_suspends_only_its_failed_task_module(self):
         safe = self.jobs[0]
         pipeline = replace(safe, id="pipeline", workflow=Workflow("pipeline", (
-            Step("safe", "kaggle.open_notebook"), Step("bad", "colab.start_runtime"))))
-        alias = replace(safe, id="bad-alias", workflow=Workflow("bad-alias", (Step("bad", "colab.start_runtime"),)))
+            Step("safe", "kaggle.open_notebook"), Step("bad", "colab_driver.start_runtime"))))
+        alias = replace(safe, id="bad-alias", workflow=Workflow("bad-alias", (Step("bad", "colab_driver.start_runtime"),)))
         seen = []
         async def execute(job):
             seen.append(job.id)
             if job.id == "pipeline":
                 return SimpleNamespace(status="failed", run_id="bad-run", results={"one": {
                     "safe": {"task": "kaggle.open_notebook", "status": "success", "success": True, "error": ""},
-                    "bad": {"task": "colab.start_runtime", "status": "failed", "success": False, "error": "MFA required"}}})
+                    "bad": {"task": "colab_driver.start_runtime", "status": "failed", "success": False, "error": "MFA required"}}})
             return {"success": True, "error": ""}
         with ScheduleStore(self.database) as state:
             failed = await self.scan(state, execute, jobs=[pipeline, safe, alias, self.jobs[1]])
@@ -697,7 +761,7 @@ os._exit(23)  # Simulate a crash without cleanup or closing the database.
             seen.append(ctx.step_id)
             return TaskResult()
         browser = SimpleNamespace(close=AsyncMock(), add_init_script=AsyncMock(), pages=[])
-        playwright = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=AsyncMock(return_value=browser)))
+        playwright = SimpleNamespace(firefox=SimpleNamespace(launch_persistent_context=AsyncMock(return_value=browser)))
         with ScheduleStore(self.database) as state:
             async def execute(item):
                 if item == self.jobs[0]:
@@ -778,6 +842,23 @@ os._exit(23)  # Simulate a crash without cleanup or closing the database.
 
 
 class SchedulerCLITests(ScheduleFixture, unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("zepuppeteer.camoufox_browser._options", side_effect=lambda **options: options))
+        super().setUp()
+        self.enterContext(patch.dict("os.environ", {"DISPLAY": ":1"}))
+
+    def test_browser_execution_requires_a_desktop_display(self):
+        self.load()
+        with patch.dict("os.environ", {}, clear=True), \
+                patch("zepuppeteer.cli.find_camoufox", return_value="/brave"), \
+                patch("zepuppeteer.cli.os.getuid", return_value=1000, create=True), \
+                redirect_stderr(io.StringIO()) as error:
+            with self.assertRaises(SystemExit) as failure:
+                self.invoke("--once", "--no-install")
+        self.assertEqual(failure.exception.code, 1)
+        self.assertIn("No desktop display found", error.getvalue())
+        self.assertFalse(self.database.exists())
+
     def invoke(self, *arguments):
         return main(["schedule", "--schedule", str(self.path), "--profiles-dir", str(self.root / "profiles"),
                      "--state-db", str(self.database), "--artifacts-dir", str(self.root / "artifacts"), *arguments])
@@ -785,9 +866,9 @@ class SchedulerCLITests(ScheduleFixture, unittest.TestCase):
     def test_dry_run_has_no_browser_or_filesystem_side_effects(self):
         self.load()
         output = io.StringIO()
-        with patch("zepuppeteer.cli.find_brave", return_value=None), \
-                patch("zepuppeteer.cli.install_brave") as installer, redirect_stdout(output):
-            self.invoke("--dry-run", "--headless", "--profile", "two")
+        with patch("zepuppeteer.cli.find_camoufox", return_value=None), \
+                patch("zepuppeteer.cli.install_camoufox") as installer, redirect_stdout(output):
+            self.invoke("--dry-run", "--profile", "two")
         plan = json.loads(output.getvalue())
         self.assertEqual([job["profile"] for job in plan["scheduled_tasks"]], ["two"])
         self.assertTrue(plan["scheduled_tasks"][0]["due"])
@@ -800,7 +881,7 @@ class SchedulerCLITests(ScheduleFixture, unittest.TestCase):
         job = self.load()[0]
         contexts = [SimpleNamespace(close=AsyncMock(), add_init_script=AsyncMock(), pages=[]) for _ in range(2)]
         launch = AsyncMock(side_effect=contexts)
-        playwright = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
+        playwright = SimpleNamespace(firefox=SimpleNamespace(launch_persistent_context=launch))
         @asynccontextmanager
         async def factory():
             yield playwright
@@ -808,16 +889,16 @@ class SchedulerCLITests(ScheduleFixture, unittest.TestCase):
         module.async_playwright = factory
         task = AsyncMock(side_effect=[asyncio.CancelledError, TaskResult()])
         with patch.dict("sys.modules", {"playwright": ModuleType("playwright"), "playwright.async_api": module}), \
-                patch("zepuppeteer.cli.find_brave", return_value="/brave"), \
+                patch("zepuppeteer.cli.find_camoufox", return_value="/brave"), \
                 patch("zepuppeteer.cli.os.getuid", return_value=1000, create=True), \
                 patch("zepuppeteer.cli.resolve_tasks", return_value={"kaggle.open_notebook": task}), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             with self.assertRaises(asyncio.CancelledError):
-                self.invoke("--once", "--headless", "--no-install", "--no-trace")
+                self.invoke("--once", "--no-install", "--no-trace")
             with ScheduleStore(self.database) as state:
                 run_id = state.entry(job)["run_id"]
                 self.assertEqual(state.entry(job)["status"], "cancelled")
-            self.invoke("--once", "--headless", "--no-install", "--no-trace")
+            self.invoke("--once", "--no-install", "--no-trace")
         with ScheduleStore(self.database) as state:
             self.assertEqual(state.entry(job)["run_id"], run_id)
             self.assertEqual(state.entry(job)["status"], "success")
@@ -830,7 +911,7 @@ class SchedulerCLITests(ScheduleFixture, unittest.TestCase):
     def test_invalid_schedule_fails_before_browser_setup(self):
         self.data["profiles"]["one"]["scheme"] = "typo"
         self.path.write_text(json.dumps(self.data))
-        with patch("zepuppeteer.cli.find_brave") as find, redirect_stderr(io.StringIO()):
+        with patch("zepuppeteer.cli.find_camoufox") as find, redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as error:
                 self.invoke("--dry-run")
         self.assertEqual(error.exception.code, 1)
@@ -859,7 +940,7 @@ class SchedulerCLITests(ScheduleFixture, unittest.TestCase):
         contexts = [SimpleNamespace(close=AsyncMock(), add_init_script=AsyncMock(), pages=[],
                                     tracing=SimpleNamespace(start=AsyncMock(), stop=AsyncMock())) for _ in range(2)]
         launch = AsyncMock(side_effect=contexts)
-        playwright = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
+        playwright = SimpleNamespace(firefox=SimpleNamespace(launch_persistent_context=launch))
         @asynccontextmanager
         async def factory():
             yield playwright
@@ -873,15 +954,15 @@ class SchedulerCLITests(ScheduleFixture, unittest.TestCase):
             contexts[0].close.assert_awaited_once()
             return TaskResult(outputs={"completed": True})
         with patch.dict("sys.modules", {"playwright": ModuleType("playwright"), "playwright.async_api": module}), \
-                patch("zepuppeteer.cli.find_brave", return_value="/brave"), \
+                patch("zepuppeteer.cli.find_camoufox", return_value="/brave"), \
                 patch("zepuppeteer.cli.os.getuid", return_value=1000, create=True), \
                 patch("zepuppeteer.cli.resolve_tasks", return_value={"kaggle.open_notebook": task}), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as error:
-                self.invoke("--once", "--headless", "--no-install")
+                self.invoke("--once", "--no-install")
             self.assertEqual(error.exception.code, 1)
             # The second pass must not launch any browsers for completed/failed occurrences.
-            self.invoke("--once", "--headless", "--no-install")
+            self.invoke("--once", "--no-install")
         self.assertEqual(seen, [("one", {}), ("two", {"message": "second"})])
         self.assertEqual(launch.await_count, 2)
         for context in contexts:

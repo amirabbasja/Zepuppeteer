@@ -2,7 +2,9 @@
 
 import argparse
 import asyncio
+from contextlib import AsyncExitStack
 from dataclasses import asdict
+from datetime import datetime
 import importlib.util
 import inspect
 import json
@@ -13,11 +15,13 @@ import signal
 import sys
 
 from .brave import find_brave, install_brave
+from .camoufox_browser import find_camoufox, install_camoufox, validate_desktop
+from .deadlines import resolve_stop_at_time, utcnow
 from .models import normalize_task_result
-from .profiles import discover_profiles, select_profiles
+from .profiles import discover_profiles, load_profile, select_profiles
 from .runner import run_profiles, run_workflow  # Keep the original public runner import working.
-from .state import StateStore, read_history
-from .workflows import load_workflow, resolve_tasks, workflow_path
+from .state import StateStore, default_state_db, read_history, read_sign_in_pauses
+from .workflows import load_workflow, resolve_tasks, workflow_backend, workflow_path
 
 
 def load_task(filename: str):
@@ -40,10 +44,14 @@ def _profile_arguments(result, *, required=False):
     result.add_argument("--layout", choices=["auto", "isolated", "native"], default="auto")
 
 
+def _state_argument(command):
+    command.add_argument("--state-db", default=default_state_db(), metavar="PATH",
+                         help="Override the app database for an existing custom installation")
+
+
 def _browser_arguments(result):
-    result.add_argument("--executable", help="Path or command name of the Brave executable")
-    result.add_argument("--no-install", action="store_true", help="Fail instead of installing missing Brave")
-    result.add_argument("--headless", action="store_true", help="Run without a desktop window")
+    result.add_argument("--executable", help="Camoufox binary for workflows, or the selected browser for manual profile setup")
+    result.add_argument("--no-install", action="store_true", help="Fail instead of fetching/installing a missing browser")
     result.add_argument("--dry-run", action="store_true", help="Preview without installing or launching")
 
 
@@ -63,17 +71,23 @@ def _positive_seconds(value):
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
-        description="Run web automation workflows across groups of persistent Brave profiles.",
+        description="Run Camoufox workflows using a driver or native desktop input across profiles.",
         epilog="Legacy mode is also supported: zepuppeteer --profiles-dir PATH [--task FILE]")
     commands = result.add_subparsers(dest="command", required=True)
+    commands.add_parser("install", help="Initialize or update the shared application database")
+    bot = commands.add_parser("bot", help="Keep Telegram commands available without a browser or scheduler")
+    _state_argument(bot)
+    bot.add_argument("--profiles-dir", default="./profiles")
+    bot.add_argument("--config-dir", default="./config")
     workflow = commands.add_parser("run", help="Run an ordered workflow on selected profiles")
     _profile_arguments(workflow)
     _selection_arguments(workflow)
     _browser_arguments(workflow)
     workflow.add_argument("--workflow", required=True, help="Workflow name or path to a .toml file")
-    workflow.add_argument("--state-db", default="./data/runs.sqlite", help="Execution history database")
+    _state_argument(workflow)
     workflow.add_argument("--artifacts-dir", default="./artifacts", help="Task output and failure evidence root")
     workflow.add_argument("--no-trace", action="store_true", help="Disable browser trace recording")
+    workflow.add_argument("--stop-time", help="Manual workflow cutoff: HH:MM in UTC, or an ISO timestamp with offset")
     schedule = commands.add_parser("schedule", help="Run due tasks from JSON schemes and profile overrides")
     _profile_arguments(schedule)
     _selection_arguments(schedule)
@@ -82,7 +96,7 @@ def parser() -> argparse.ArgumentParser:
     schedule.add_argument("--poll-seconds", type=_positive_seconds, default=30,
                           help="Seconds between due-task scans (default: 30)")
     schedule.add_argument("--once", action="store_true", help="Run currently due tasks once, then exit")
-    schedule.add_argument("--state-db", default="./data/runs.sqlite", help="Schedule state and execution history")
+    _state_argument(schedule)
     schedule.add_argument("--artifacts-dir", default="./artifacts", help="Task output and failure evidence root")
     schedule.add_argument("--no-trace", action="store_true", help="Disable browser trace recording")
     profiles = commands.add_parser("profiles", help="List selected profiles without opening Brave")
@@ -90,38 +104,55 @@ def parser() -> argparse.ArgumentParser:
     _selection_arguments(profiles)
     profiles.add_argument("--include-disabled", action="store_true")
     profiles.add_argument("--names", action="store_true", help="Print only profile names, one per line")
+    profiles.add_argument("--browser", choices=["brave", "camoufox"], default="brave")
     create = commands.add_parser("createProfile", aliases=["create-profile"],
                                  help="Initialize or reopen a Brave profile for manual login")
     create.add_argument("profile_name", help="Profile directory name (existing configuration is preserved)")
     create.add_argument("--profiles-dir", default="./profiles")
-    create.add_argument("--executable", help="Path or command name of the Brave executable")
-    create.add_argument("--no-install", action="store_true", help="Fail instead of installing missing Brave")
+    create.add_argument("--browser", choices=["brave", "camoufox"], default="brave",
+                        help="Use camoufox to prepare driver task logins (default: brave)")
+    create.add_argument("--executable", help="Path or command name of the selected browser binary")
+    create.add_argument("--no-install", action="store_true", help="Fail instead of installing/fetching the selected browser")
     create.add_argument("--dry-run", action="store_true", help="Preview without creating files or opening Brave")
     open_profile = commands.add_parser("openProfile", aliases=["open-profile"],
-                                       help="Open an existing profile in regular Brave for manual login")
+                                       help="Open an existing profile in Camoufox for manual login")
     open_profile.add_argument("profile_name", help="Profile directory name")
     open_profile.add_argument("--profiles-dir", default="./profiles")
-    open_profile.add_argument("--executable", help="Path or command name of the Brave executable")
-    open_profile.add_argument("--dry-run", action="store_true", help="Print the Brave command without launching")
+    open_profile.add_argument("--browser", choices=["brave", "camoufox"], default="camoufox",
+                              help="Browser for manual login (default: camoufox)")
+    open_profile.add_argument("--executable", help="Path or command name of the selected browser binary")
+    open_profile.add_argument("--no-install", action="store_true", help="Fail instead of fetching missing Camoufox")
+    open_profile.add_argument("--dry-run", action="store_true", help="Preview the selected browser and profile without launching")
+    remove = commands.add_parser("removeProfile", aliases=["remove-profile"],
+                                 help="Remove a closed Camoufox profile, including sessions and fingerprint")
+    remove.add_argument("profile_name", help="Profile directory name")
+    remove.add_argument("--profiles-dir", default="./profiles")
+    remove.add_argument("--browser", choices=["camoufox"], default="camoufox",
+                        help="Browser data to remove (default: camoufox)")
+    remove.add_argument("--dry-run", action="store_true", help="Preview the Camoufox data directory to remove")
     vpn = commands.add_parser("vpnCheck", help="Check one profile's VPN without opening Brave")
     vpn.add_argument("profile_name", help="Profile directory name")
     vpn.add_argument("--profiles-dir", default="./profiles")
     vpn.add_argument("--timeout", type=float, default=15, help="Probe timeout in seconds (default: 15)")
     vpn.add_argument("--url", default="https://1.1.1.1/cdn-cgi/trace", help="HTTPS connectivity probe URL")
     history = commands.add_parser("history", help="Read execution history as JSON")
-    history.add_argument("--state-db", default="./data/runs.sqlite")
+    _state_argument(history)
     history.add_argument("--limit", default=20, type=int)
     history.add_argument("--run-id", help="Show profile and step details for one run")
+    resume = commands.add_parser("resume-profile", help="Allow future tasks after manually signing in to a paused profile")
+    resume.add_argument("profile_name", help="Profile directory name")
+    _state_argument(resume)
     return result
 
 
 def legacy_parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
-        description="Launch Brave profiles sequentially, optionally running a Python task on each."
+        description="Launch Camoufox profiles sequentially, optionally running a Playwright task on each."
     )
     _profile_arguments(result, required=True)
     _browser_arguments(result)
     result.add_argument("--task", help="Python module defining async def run(context, profile)")
+    _state_argument(result)
     return result
 
 
@@ -134,6 +165,53 @@ def _profile_json(profile):
 
 async def run(args) -> None:
     command = getattr(args, "command", None)
+    if command == "install":
+        from .scheduler import ScheduleStore
+        from .telegram_commands import initialize
+        with ScheduleStore() as state:
+            initialize(state)
+            print(f"Application database ready at {state.path}")
+        return
+    if command == "bot" or (command not in {"schedule", "profiles", "history", "resume-profile", "removeProfile", "remove-profile"}
+                             and not getattr(args, "dry_run", False)):
+        from .telegram_bot import telegram_app_bot
+        profiles = getattr(args, "profile", None) or []
+        if getattr(args, "profile_name", None):
+            profiles = [args.profile_name]
+        async with telegram_app_bot(command or "legacy", state_db=getattr(args, "state_db", None),
+                                    profiles=profiles, required=command == "bot",
+                                    profiles_dir=getattr(args, "profiles_dir", "./profiles"),
+                                    config_dir=getattr(args, "config_dir", "./config")):
+            if command == "bot":
+                print("Telegram command listener running. Press Ctrl+C to stop.", flush=True)
+                await asyncio.Event().wait()
+            else:
+                await _run(args)
+    else:
+        await _run(args)
+
+
+async def _run(args) -> None:
+    command = getattr(args, "command", None)
+    if command == "resume-profile":
+        with StateStore(args.state_db) as state:
+            resumed = state.resume_profile(args.profile_name)
+        print(f"Profile {args.profile_name!r} " + ("resumed." if resumed else "has no sign-in pause."))
+        return
+    if command in {"removeProfile", "remove-profile"}:
+        from .tasks.removeProfile import removeProfile
+        result = await removeProfile(args.profile_name, profiles_dir=args.profiles_dir, dry_run=args.dry_run)
+        if not result.success:
+            raise RuntimeError(result.error)
+        return
+    if command in {"openProfile", "open-profile", "createProfile", "create-profile"} and args.browser == "camoufox":
+        from .tasks.camoufox_profile import camoufox_profile
+        result = await camoufox_profile(args.profile_name, profiles_dir=args.profiles_dir,
+            executable=args.executable, no_install=args.no_install, dry_run=args.dry_run,
+            create=command in {"createProfile", "create-profile"})
+        if not result.success:
+            raise RuntimeError(result.error)
+        return
     if command in {"openProfile", "open-profile"}:
         from .tasks.openProfile import openProfile
         result = await openProfile(args.profile_name, profiles_dir=args.profiles_dir, executable=args.executable,
@@ -157,19 +235,29 @@ async def run(args) -> None:
     if command == "history":
         print(json.dumps(read_history(args.state_db, limit=args.limit, run_id=args.run_id), indent=2))
         return
-    available_profiles = discover_profiles(args.profiles_dir, args.layout)
+    workflow = load_workflow(workflow_path(args.workflow, args.config_dir)) if command == "run" else None
+    browser_name = getattr(args, "browser", "brave") if command == "profiles" else "camoufox"
+    automated = command in {"run", "schedule"} or getattr(args, "task", None)
+    pauses = read_sign_in_pauses(args.state_db) if automated else {}
+    deferred = pauses if pauses and not args.dry_run else {}
+    available_profiles = discover_profiles(args.profiles_dir, args.layout, browser=browser_name, defer_browser_for=deferred)
     profiles = select_profiles(
         available_profiles, group=getattr(args, "group", None),
         groups_file=Path(getattr(args, "config_dir", "config")) / "groups.toml",
         names=getattr(args, "profile", None), tags=getattr(args, "tag", None),
         include_disabled=getattr(args, "include_disabled", False))
     if command == "profiles":
+        if browser_name == "camoufox":
+            profiles = [profile for profile in profiles if profile.user_data_dir.is_dir()]
         if args.names:
             print("\n".join(profile.name for profile in profiles))
         else:
             print(json.dumps([_profile_json(profile) for profile in profiles], indent=2))
         return
-    workflow = load_workflow(workflow_path(args.workflow, args.config_dir)) if command == "run" else None
+    manual_stop = (resolve_stop_at_time(args.stop_time, utcnow())
+                   if command == "run" and args.stop_time else None)
+    if workflow and any(step.wait_until_stop for step in workflow.steps) and manual_stop is None:
+        raise ValueError(f"Workflow {workflow.name} requires --stop-time HH:MM, or a daily/weekly schedule window.")
     tasks = resolve_tasks(workflow) if workflow else None
     scheduled_jobs = []
     if command == "schedule":
@@ -181,74 +269,117 @@ async def run(args) -> None:
                           if job.profile.name in selected]
         if not scheduled_jobs:
             raise ValueError("No enabled scheduled tasks match the selected profiles.")
-        assigned = {job.profile.name for job in scheduled_jobs}
-        profiles = [profile for profile in profiles if profile.name in assigned]
+        profiles = list({(job.profile.name, job.profile.user_data_dir): job.profile for job in scheduled_jobs}.values())
         tasks = {}
         for job in scheduled_jobs:
             tasks.update(resolve_tasks(job.workflow))
     task_filename = getattr(args, "task", None)
-    if args.headless and not workflow and not scheduled_jobs and not task_filename and not args.dry_run:
-        raise ValueError("--headless requires --task so the browser can finish automatically.")
-    executable = find_brave(args.executable)
+    workflows = [workflow] if workflow else [job.workflow for job in scheduled_jobs]
+    needs_driver = not workflows or any(workflow_backend(item) == "driver" for item in workflows)
+    needs_desktop = any(workflow_backend(item) == "desktop" for item in workflows)
     if args.dry_run:
+        executable = find_camoufox(args.executable)
         plan = {
-            "executable": executable or "Brave will be installed using sudo + APT",
+            "executable": executable or "Camoufox will be installed with python -m camoufox fetch",
+            "browser": "camoufox",
+            "automation": "mixed" if needs_driver and needs_desktop else "driver" if needs_driver else "desktop",
             "profiles": [_profile_json(profile) for profile in profiles],
         }
         if workflow:
             plan["workflow"] = asdict(workflow)
             plan["state_db"] = str(Path(args.state_db).expanduser().resolve())
             plan["artifacts_dir"] = str(Path(args.artifacts_dir).expanduser().resolve())
+        for item in plan["profiles"]:
+            if item["name"] in pauses:
+                item["sign_in_required"] = pauses[item["name"]]
         if scheduled_jobs:
             plan["schedule"] = str(Path(args.schedule).expanduser().resolve())
             plan["scheduled_tasks"] = schedule_plan(scheduled_jobs, args.state_db)
+            for item, job in zip(plan["scheduled_tasks"], scheduled_jobs):
+                item["browser"] = "camoufox"
+                item["automation"] = workflow_backend(job.workflow)
+                item["user_data_dir"] = str(job.profile.user_data_dir)
             plan["state_db"] = str(Path(args.state_db).expanduser().resolve())
             plan["artifacts_dir"] = str(Path(args.artifacts_dir).expanduser().resolve())
         print(json.dumps(plan, indent=2))
         return
     # Validate task and environment before changing the system.
     task = load_task(task_filename) if task_filename else None
-    if hasattr(os, "getuid") and os.getuid() == 0:
-        raise RuntimeError("Run Brave as your normal desktop user, not root.")
-    if not args.headless and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        raise RuntimeError("No desktop display found. Run in a desktop terminal or use --headless with --task.")
-    try:
-        from playwright.async_api import async_playwright
-    except ImportError as error:
-        raise RuntimeError("Playwright is missing. Install the project with: python -m pip install -e .") from error
-    if not executable:
-        if args.no_install:
-            raise RuntimeError("Brave is not installed. Remove --no-install to install it automatically.")
-        install_brave()
-        executable = find_brave()
-        if not executable:
-            raise RuntimeError("Installation finished but Brave could not be found on PATH.")
-    async with async_playwright() as playwright:
+    async with AsyncExitStack() as browser_sessions:
+        sessions = {}
+
+        async def session_for(backend):
+            if backend not in sessions:
+                sessions[backend] = await _browser_session(backend, args, browser_sessions)
+            return sessions[backend]
+
+        async def browser_for(backend, profile):
+            if profile.name in deferred:
+                root = Path(args.profiles_dir).expanduser().resolve()
+                native = args.layout == "native" or (args.layout == "auto" and (root / "Local State").is_file())
+                profile = load_profile(root / profile.name, native=native, browser="camoufox")
+            playwright, executable = await session_for(backend)
+            return playwright, executable, profile
+
+        # Keep startup validation for runnable work. A scheduler started with only
+        # paused profiles can prepare its browser later, after a manual resume.
+        assignments = ([(job.profile, workflow_backend(job.workflow)) for job in scheduled_jobs] if scheduled_jobs else
+                       [(profile, workflow_backend(workflow) if workflow else "driver") for profile in profiles])
+        for profile, backend in assignments:
+            if profile.name not in pauses or not (workflow or scheduled_jobs or task):
+                await session_for(backend)
         if workflow:
             with StateStore(args.state_db) as state:
-                summary = await run_workflow(playwright, profiles, executable, workflow, tasks, state,
-                                             args.artifacts_dir, headless=args.headless, trace=not args.no_trace)
+                summary = await run_workflow(None, profiles, None, workflow, tasks, state,
+                                             args.artifacts_dir, trace=not args.no_trace,
+                                             scheduled_stop_at=manual_stop, browser_for=browser_for)
             if summary.failed:
                 raise RuntimeError(f"Workflow {workflow.name} failed for {summary.failed} profile(s); "
                                    f"inspect history with --run-id {summary.run_id}.")
         elif scheduled_jobs:
             with scheduler_lock(args.state_db), ScheduleStore(args.state_db) as state:
                 async def execute(job):
-                    return await run_workflow(playwright, [job.profile], executable, job.workflow, tasks, state,
-                                              args.artifacts_dir, headless=args.headless, trace=not args.no_trace,
-                                              retry_tasks=False, attention_notifications=False,
-                                              run_id=state.entry(job)["run_id"], resume=True)
+                    occurrence = datetime.fromisoformat(state.entry(job)["occurrence_at"])
+                    stop_at = state.entry(job)["stop_at"]
+                    return await run_workflow(None, [job.profile], None, job.workflow, tasks, state,
+                                              args.artifacts_dir, trace=not args.no_trace,
+                                              retry_tasks=False, attention_notifications=False, browser_for=browser_for,
+                                              run_id=state.entry(job)["run_id"], resume=True,
+                                              scheduled_at=occurrence, schedule_timezone=job.recurrence.zone.key,
+                                              scheduled_stop_at=datetime.fromisoformat(stop_at) if stop_at else None)
 
                 print(f"Watching {len(scheduled_jobs)} scheduled task(s); poll interval {args.poll_seconds:g}s.",
                       flush=True)
                 from .telegram_bot import telegram_scheduler_bot
-                async with telegram_scheduler_bot(scheduled_jobs, state, enabled=not args.once):
+                async with telegram_scheduler_bot(scheduled_jobs, state,
+                                                  profiles_dir=args.profiles_dir, config_dir=args.config_dir):
                     failed = await run_scheduler(scheduled_jobs, execute, state,
-                                                 poll_seconds=args.poll_seconds, once=args.once)
+                                                 poll_seconds=args.poll_seconds, once=args.once, artifact_root=args.artifacts_dir)
             if failed:
                 raise RuntimeError(f"{failed} scheduled task(s) failed; inspect workflow history for details.")
         else:
-            await run_profiles(playwright, profiles, executable, task, args.headless)
+            playwright, executable = sessions.get("driver", (None, None))
+            await run_profiles(playwright, profiles, executable, task, state_db=args.state_db,
+                               task_name=Path(task_filename).name if task_filename else None, browser_for=browser_for)
+
+
+async def _browser_session(backend, args, stack):
+    validate_desktop()
+    executable = find_camoufox(args.executable)
+    if not executable:
+        if args.no_install:
+            raise RuntimeError("Camoufox is not installed. Run python -m camoufox fetch or remove --no-install.")
+        install_camoufox()
+        executable = find_camoufox()
+        if not executable:
+            raise RuntimeError("Camoufox fetch finished but the browser could not be found.")
+    if backend == "desktop":
+        return None, executable
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError as error:
+        raise RuntimeError("Playwright is missing. Install the project with: python -m pip install -e .") from error
+    return await stack.enter_async_context(async_playwright()), executable
 
 
 def main(argv=None) -> None:

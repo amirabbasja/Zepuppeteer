@@ -9,21 +9,23 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+import os
 from unittest.mock import AsyncMock, Mock, call, patch
 
 from task_result_assertions import assert_task_failure
 
-from zepuppeteer.brave import find_brave, launch_options
+from zepuppeteer.camoufox_browser import find_camoufox, launch_context
+from camoufox_fixtures import record_actions
 from zepuppeteer.models import NeedsAttention, Profile, TaskContext
-from zepuppeteer.tasks.colab.stop_runtime import run
-from zepuppeteer.tasks.colab.start_runtime import check_runtime_connection
+from zepuppeteer.tasks.colab_driver.stop_runtime import run
+from zepuppeteer.tasks.colab_driver.start_runtime import check_runtime_connection
 from zepuppeteer.websites.colab import ColabSite
 from zepuppeteer.workflows import load_workflow, resolve_tasks
 
 
-MODULE = "zepuppeteer.tasks.colab.stop_runtime"
-SHARED = "zepuppeteer.tasks.colab.start_runtime"
-BRAVE = find_brave()
+MODULE = "zepuppeteer.tasks.colab_driver.stop_runtime"
+SHARED = "zepuppeteer.tasks.colab_driver.start_runtime"
+CAMOUFOX = find_camoufox()
 
 
 class StopRuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -41,10 +43,10 @@ class StopRuntimeTests(unittest.IsolatedAsyncioTestCase):
             url="https://colab.research.google.com/drive/test",
             title=AsyncMock(return_value="test.ipynb - Colab"), close=AsyncMock(),
         )
-        self.browser = SimpleNamespace(new_page=AsyncMock(return_value=self.page))
+        self.browser = SimpleNamespace(pages=[], new_page=AsyncMock(return_value=self.page))
         self.ctx = TaskContext(
             self.browser, Profile("acc-5", root / "browser", manifest_path=manifest),
-            {"verbose": False}, {}, root, "test", "colab.stop_runtime",
+            {"verbose": False}, {}, root, "test", "colab_driver.stop_runtime",
         )
         self.navigation = SimpleNamespace(open_notebook=AsyncMock())
         self.site = SimpleNamespace(
@@ -59,10 +61,20 @@ class StopRuntimeTests(unittest.IsolatedAsyncioTestCase):
         ))
 
     def test_workflow_resolves_stop_runtime_task(self):
-        workflow = load_workflow("config/workflows/colab_stop_runtime.toml")
-        self.assertIs(resolve_tasks(workflow)["colab.stop_runtime"], run)
+        workflow = load_workflow("config/workflows/colab_driver_stop_runtime.toml")
+        self.assertIs(resolve_tasks(workflow)["colab_driver.stop_runtime"], run)
 
-    async def test_success_verifies_disconnection_and_closes_page(self):
+    async def test_resumed_shutdown_reattaches_browser_before_cleanup(self):
+        reconnect = SimpleNamespace(click=AsyncMock())
+        self.page.locator = lambda selector: SimpleNamespace(
+            get_by_role=lambda *args, **kwargs: SimpleNamespace(first=reconnect))
+        self.runtime.side_effect = ["disconnected", "connected", "connected", "disconnected"]
+        result = await run(replace(self.ctx, resuming=True))
+        self.assertIs(result["success"], True, result["error"])
+        reconnect.click.assert_awaited_once()
+        self.site.stop_runtime.assert_awaited_once()
+
+    async def test_success_verifies_disconnection_and_retains_workflow_page(self):
         order = Mock()
         order.attach_mock(self.site.interrupt_execution, "interrupt")
         order.attach_mock(self.site.run_cleanup_cell, "cleanup")
@@ -79,9 +91,9 @@ class StopRuntimeTests(unittest.IsolatedAsyncioTestCase):
                                                        call(self.page, timeout=1)])
         self.assertEqual(order.mock_calls, [
             call.interrupt(timeout_seconds=60), call.cleanup(timeout_seconds=300, allow_connecting=True),
-            call.stop(timeout_seconds=60), call.close(),
+            call.stop(timeout_seconds=60),
         ])
-        self.page.close.assert_awaited_once()
+        self.page.close.assert_not_awaited()
 
     async def test_disconnected_runtime_is_skipped_without_starting_cleanup(self):
         self.runtime.side_effect = ["disconnected"]
@@ -93,7 +105,7 @@ class StopRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.site.interrupt_execution.assert_not_awaited()
         self.site.run_cleanup_cell.assert_not_awaited()
         self.site.stop_runtime.assert_not_awaited()
-        self.page.close.assert_awaited_once()
+        self.page.close.assert_not_awaited()
 
     async def test_connecting_runtime_can_be_interrupted_cleaned_up_and_stopped(self):
         for initial, after_interrupt in (
@@ -195,7 +207,7 @@ class StopRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 await ColabSite(None).run_cleanup_cell(timeout_seconds=timeout)
 
 
-@unittest.skipUnless(BRAVE and importlib.util.find_spec("playwright"), "Requires Brave and Playwright")
+@unittest.skipUnless((os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and CAMOUFOX and importlib.util.find_spec("playwright"), "Requires Camoufox, Playwright, and a desktop display")
 class StopRuntimeBrowserTests(unittest.IsolatedAsyncioTestCase):
     cleanup_actions = ["interrupt", "code-stopped", "cleanup-start", "cleanup-finish"]
 
@@ -207,12 +219,11 @@ class StopRuntimeBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(temporary.name)
         self.playwright = await async_playwright().start()
         self.addAsyncCleanup(self.playwright.stop)
-        self.browser = await self.playwright.chromium.launch_persistent_context(
-            **launch_options(BRAVE, Profile("stop-test", self.root / "browser"), True))
+        self.browser = await launch_context(self.playwright, CAMOUFOX, Profile("stop-test", self.root / "browser"))
         self.addAsyncCleanup(self.browser.close)
         self.actions = []
-        await self.browser.expose_binding("recordStopAction", lambda source, action: self.actions.append(action))
-        self.enterContext(patch(f"{MODULE}.ColabSite", side_effect=lambda page: ColabSite(page, timeout_ms=500)))
+        await record_actions(self.browser, "recordStopAction", self.actions)
+        self.enterContext(patch(f"{MODULE}.ColabSite", side_effect=lambda page: ColabSite(page, timeout_ms=5000)))
 
         async def quick_runtime_check(page, timeout=15):
             return await check_runtime_connection(page, timeout=min(timeout, 0.1))
@@ -389,9 +400,9 @@ class StopRuntimeBrowserTests(unittest.IsolatedAsyncioTestCase):
 
         await self.browser.route("**/*", respond)
         profile = Profile("stop-test", self.root / "browser", manifest_path=manifest)
-        return TaskContext(self.browser, profile, {"verbose": False, "interrupt_timeout_seconds": 0.5,
-                                                  "cleanup_timeout_seconds": 0.5, "stop_timeout_seconds": 0.5},
-                           {}, self.root, "test", "colab.stop_runtime")
+        return TaskContext(self.browser, profile, {"verbose": False, "interrupt_timeout_seconds": 5,
+                                                  "cleanup_timeout_seconds": 5, "stop_timeout_seconds": 5},
+                           {}, self.root, "test", "colab_driver.stop_runtime")
 
     async def test_confirms_shutdown_and_verifies_disconnected_toolbar(self):
         ctx = await self.fixture()

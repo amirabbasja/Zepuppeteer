@@ -5,7 +5,8 @@ import json
 import re
 from urllib.parse import urlsplit
 
-from ..models import NeedsAttention
+from ..models import NeedsAttention, SignInRequired
+from .colab_source import activate_cell_editor, read_cell_source
 
 
 DEFAULT_NOTEBOOK_URL = "https://colab.research.google.com/notebooks/intro.ipynb"
@@ -44,19 +45,8 @@ class ColabSite:
     async def _read_cell_source(self, cell) -> str | None:
         """Activate a cell and read its full editor source, including Monaco models."""
         await cell.scroll_into_view_if_needed(timeout=self.timeout_ms)
-        await cell.click(timeout=self.timeout_ms)
-        return await cell.evaluate("""cell => {
-            if (cell.querySelector('.monaco-editor')) {
-                const editors = globalThis.monaco?.editor?.getEditors?.() || [];
-                const editor = editors.find(editor => cell.contains(editor.getDomNode()));
-                return editor?.getModel()?.getValue() ?? null;
-            }
-            const codeMirror = cell.querySelector('.CodeMirror')?.CodeMirror;
-            if (codeMirror) return codeMirror.getValue();
-            const input = cell.querySelector('textarea, [contenteditable="true"]');
-            if (!input) return null;
-            return input.tagName === 'TEXTAREA' ? input.value : input.innerText;
-        }""")
+        await activate_cell_editor(cell, timeout_ms=self.timeout_ms)
+        return await read_cell_source(self.page, cell)
 
     async def interrupt_execution(self, *, timeout_seconds: float = 60) -> None:
         """Interrupt notebook execution and wait for all running/queued cells to stop."""
@@ -102,10 +92,10 @@ class ColabSite:
             source = await self._read_cell_source(cell)
             if source is None:
                 raise NeedsAttention("Could not read a code cell's full source to identify the #cleanup cell.")
-            if source.splitlines() and source.splitlines()[0].strip() == "#cleanup":
+            if next((line.strip() for line in source.splitlines() if line.strip()), "") == "#cleanup":
                 matches.append(await cell.get_attribute("id"))
         if len(matches) != 1 or not matches[0]:
-            raise NeedsAttention("The notebook must have exactly one code cell whose first line is #cleanup.")
+            raise NeedsAttention("The notebook must have exactly one code cell whose first nonblank source line is #cleanup.")
         cell_id = matches[0]
         cell = self.page.locator(f".cell.code[id={json.dumps(cell_id)}]")
         if await cell.count() != 1:
@@ -276,7 +266,7 @@ class ColabSite:
             source = await self._read_cell_source(candidate)
             if source is None:
                 raise NeedsAttention("Could not read a code cell's full source to identify the startup target.")
-            if source.splitlines() and source.splitlines()[0].strip() == "#cleanup":
+            if next((line.strip() for line in source.splitlines() if line.strip()), "") == "#cleanup":
                 continue
             last_cell = candidate
             break
@@ -307,14 +297,19 @@ class ColabSite:
 
     async def _check_attention(self, *, check_dialogs=False) -> None:
         host = urlsplit(self.page.url).hostname
-        if host in {"accounts.google.com", "consent.google.com"}:
+        if host == "accounts.google.com":
+            raise SignInRequired("Colab requires Google sign-in. Complete it manually in this profile.")
+        if host == "consent.google.com":
             raise NeedsAttention("Colab requires Google sign-in or consent. Complete it manually in this profile, then retry.")
         if host != "colab.research.google.com":
             raise RuntimeError(f"Colab redirected to an unexpected website: {self.page.url}")
         # Public notebooks have a normal Sign in link; its presence is not an error.
         # Restrict text checks to dialogs so notebook contents cannot trigger them.
-        permission = self.page.get_by_role("dialog").filter(has_text=re.compile(
-            r"you need access|request access|access denied|permission denied|sign in to continue", re.I)).first
+        dialogs = self.page.get_by_role("dialog")
+        if await dialogs.filter(has_text=re.compile(r"sign in to continue", re.I)).first.is_visible():
+            raise SignInRequired("Colab requires Google sign-in to continue.")
+        permission = dialogs.filter(has_text=re.compile(
+            r"you need access|request access|access denied|permission denied", re.I)).first
         if await permission.is_visible():
             raise NeedsAttention("This profile needs sign-in or permission to view the Colab notebook.")
         load_error = self.page.get_by_role("dialog").filter(has_text=re.compile(
@@ -351,7 +346,9 @@ class ColabSite:
             raise
         await self._check_attention()
         if response is not None:
-            if response.status in (401, 403):
+            if response.status == 401:
+                raise SignInRequired("Colab returned HTTP 401 and requires sign-in.")
+            if response.status == 403:
                 raise NeedsAttention(f"Colab returned HTTP {response.status}; check this profile's notebook access.")
             if response.status >= 400:
                 raise RuntimeError(f"Colab returned HTTP {response.status} while opening the notebook.")

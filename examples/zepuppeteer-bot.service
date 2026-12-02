@@ -1,0 +1,19 @@
+# User service: replace both /absolute/path/to/Zepuppeteer paths before installing.
+[Unit]
+Description=Zepuppeteer Telegram command listener
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/absolute/path/to/Zepuppeteer
+# Set this to your running desktop/VNC display for /run workflow commands.
+Environment=DISPLAY=:1
+ExecStart=/absolute/path/to/Zepuppeteer/.venv/bin/python -m zepuppeteer bot
+Restart=always
+RestartSec=5
+TimeoutStopSec=45
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

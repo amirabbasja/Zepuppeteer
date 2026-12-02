@@ -1,15 +1,12 @@
 # Zepuppeteer
 
-Zepuppeteer runs reusable **Python + Playwright web automations across groups of
-persistent Brave profiles**. Each profile keeps its own cookies and website
-sessions. A workflow opens one profile, executes its ordered tasks across the
-required websites, records the results, closes Brave, and continues to the next
-profile.
-
-The project uses the Brave executable installed on your machine, controlled over
-a local pipe. No separate Playwright browser download or exposed debugging port
-is required. The included workflow operates on a local HTML page so the complete
-pipeline can be tested without a website account or network connection.
+Zepuppeteer runs reusable **Python + Playwright driver workflows in persistent
+Camoufox profiles**. Each account keeps its own cookies and website sessions.
+The runner opens one profile, executes its ordered tasks, records results, and
+closes the browser before continuing. `colab_driver*` workflows use Camoufox's
+Firefox build and Playwright; `colab_human*` workflows use normal Camoufox
+with local screenshots and OS input, sharing the same saved account profile.
+All browser sessions use visible windows on your desktop or VNC display.
 
 ## Quick start
 
@@ -23,230 +20,127 @@ sudo apt-get install -y curl ca-certificates wireguard-tools iproute2 util-linux
 
 python3 -m venv .venv
 source .venv/bin/activate
+python -m pip install -r requirements.txt
 python -m pip install -e .
+python -m zepuppeteer install
+python -m camoufox fetch
 
 mkdir -p profiles/account-1/src profiles/account-2/src
-cp examples/profile.toml prVofiles/account-1/profile.toml
+cp examples/profile.toml profiles/account-1/profile.toml
 cp examples/profile.toml profiles/account-2/profile.toml
 
 # Inspect exactly which profiles and tasks would run.
-python -m zepuppeteer run --group demo --workflow demo --dry-run
+python -m zepuppeteer --profiles-dir ./profiles --dry-run
 
-# Execute the local demo without opening visible browser windows.
-python -m zepuppeteer run --group demo --workflow demo --headless
+# Execute the local demo in your desktop or VNC session.
+python -m zepuppeteer --profiles-dir ./profiles --task examples/demo_task.py
 
 # Inspect persisted results.
 python -m zepuppeteer history
 ```
 
-Alternatively, use `uv sync --locked`, then prefix commands with `uv run`.
+The app install command creates or updates `data/runs.sqlite` in the checkout.
+The scheduler, Telegram, history, and profile recovery find that same file from
+any working directory. Reinstalling preserves existing runs, schedules, and pauses.
+The scheduler service installer runs this database setup automatically.
+For a wheel installation outside a checkout, the database lives in
+`$XDG_STATE_HOME/zepuppeteer/runs.sqlite`, which defaults to
+`~/.local/state/zepuppeteer/runs.sqlite`.
+
+Alternatively, use `uv sync --locked --link-mode copy`, then `uv run zepuppeteer install`.
+Prefix further Python commands with `uv run`.
 `uv.lock` pins dependencies. Python 3.10 uses `tomli` for TOML parsing; newer
-If Brave is missing, execution can install it through its official Ubuntu/Debian
-APT repository using sudo. The installer needs network access and may prompt for
-your sudo password. It also installs `wireguard-tools` and `iproute2` for VPN
-checks. If Brave is already installed, use the native dependency commands above
-to add these tools. Pass `--no-install` to fail instead, or
-`--executable /path/to/brave-browser` to select an existing executable. Do not run
-the application itself as root. Headless execution needs no desktop display;
-visible execution requires DISPLAY or WAYLAND_DISPLAY.
+Python versions use the built-in `tomllib`.
 
-Automated launches start the selected Brave profile with a blank page instead of
-restoring previous or pinned tabs. Before launch, its startup preference is set
-to New Tab and the pinned-tab startup list is cleared; cookies and saved logins
-are retained. Original preferences are saved once beside `Preferences` as
-`Preferences.before-zepuppeteer-startup`. This startup setting also applies to
-subsequent manual launches of that profile. Close Brave before running a workflow.
-
-### Brave crashes on a missing GNOME settings key
-
-If startup reports `TargetClosedError` together with `font-antialiasing` or
-`Settings schema ... does not contain a key named 'antialiasing'`, Brave has
-crashed while initializing its Linux desktop UI, before workflow tasks run.
-A Python environment or packaged terminal can expose incompatible GNOME schemas.
-On Linux, the launcher uses `/usr/share/glib-2.0/schemas` for Brave when its
-compiled schema cache exists. This changes only the browser's environment and
-preserves the display and desktop session settings.
-
-Retry the original command after updating the code:
+If `python -m camoufox fetch` reports `No module named camoufox`, check the
+interpreter: the Cloudspace/Conda `python` is separate from this repository's
+`.venv`. Activate it with `source .venv/bin/activate`, or use its Python directly
+from the repository root:
 
 ```bash
-python -m zepuppeteer run --workflow colab --profile acc-5
+.venv/bin/python -m camoufox fetch
+.venv/bin/python -m zepuppeteer createProfile PROFILE --browser camoufox
+.venv/bin/python -m zepuppeteer openProfile PROFILE
 ```
+
+If `.venv` has not been installed yet, run `uv sync --locked` first. Install
+the project's dependencies before fetching the browser; the fetch command
+downloads browser assets, not the Python package itself.
+
+Some Studio environments set `UV_LINK_MODE=symlink`. When the package cache is
+temporary, those links break after the cache is cleared. Use `--link-mode copy`
+when installing or updating dependencies. To repair an existing environment:
+
+```bash
+uv sync --locked --extra human --reinstall --link-mode copy
+```
+
+Driver execution fetches a missing Camoufox browser with `python -m camoufox fetch`.
+Use `--no-install` to require an existing installation, or
+`--executable /path/to/camoufox-bin` to choose a Camoufox binary. A separate
+`playwright install` download is unnecessary. The lockfile pairs Camoufox 0.5.9
+with a supported Playwright version. Keep both dependencies synchronized.
+
+Driver logins live in `profiles/<id>/camoufox/`, separate from Brave data in
+`src/` or a configured native Brave profile. Existing Chromium cookies and
+profiles cannot be opened as Firefox profiles. Log in once for each account:
+
+```bash
+python -m zepuppeteer createProfile account-1 --browser camoufox
+python -m zepuppeteer openProfile account-1
+python -m zepuppeteer run --workflow colab_driver --profile account-1
+```
+
+`createProfile` preserves existing `profile.toml` settings. Both manual commands open a
+regular Camoufox window without Playwright or a debugging connection and retain
+any configured VPN until it closes. They reuse the saved fingerprint and logins. Close
+the account's browser before running its workflow. Camoufox launches suppress
+session/crash restoration while retaining cookies and saved logins.
+All Camoufox profile launches allow first-party and third-party cookies and enable
+service workers so Colab can display output from its separate output domain.
+Close an already-open window and reopen it to use an updated manual launcher.
+Use `.venv/bin/python -m zepuppeteer openProfile PROFILE --browser camoufox` if
+your shell's `python` still points to another environment.
+
+`openProfile` defaults to Camoufox; use `--browser brave` for manual Brave logins.
+Both workflow modes use Camoufox. The default `createProfile` command still
+prepares a separate manual Brave profile; use `--browser camoufox` for Colab.
+A schedule can contain both automation modes; `--executable` selects Camoufox
+for both. Linux browser processes inherit the
+desktop environment and use system GNOME schemas when available.
 
 ## Moving this codebase to a server
 
-Use this checklist when moving from the development desktop to an Ubuntu/Debian
-server. There is no patched Brave binary to copy: the browser changes below are
-implemented in the Python launcher and are applied on the server at execution
-time. Browser profiles, login sessions, credentials, and OS services still need
-separate setup.
+Use a normal desktop user on the server and provide a working desktop or VNC
+session with `DISPLAY` or `WAYLAND_DISPLAY`. Setting a variable without a running
+display is insufficient. The runner does not offer headless mode.
 
-### 1. Transfer the source and account configuration
-
-Copy or commit the latest source, `pyproject.toml`, `uv.lock`, and `config/`.
-A Git clone only transfers committed files. Transfer these ignored files
-separately when needed:
-
-| Location | What to do on the server |
-| --- | --- |
-| `profiles/<id>/profile.toml` | Copy each account's configuration, including its Brave display name, Google login username, notebook URL, and notebook name. |
-| `schedules/` | Copy the JSON schedules separately; these local configurations are ignored by Git. |
-| `.env` | Recreate the Telegram bot token and destination chat, or set environment variables instead. Keep the real credentials out of Git. |
-| `~/.config/BraveSoftware/Brave-Browser/` | Recreate the named profiles on the server, or transfer browser data separately as described below. This directory is outside the repo. |
-| `profiles/<id>/src/` | Transfer only when using managed local browser data instead of `brave_browser_displayName`. |
-| `data/` and `artifacts/` | Optionally copy execution history and evidence after stopping active workflows. Old history may contain paths from the previous machine. |
-
-Rebuild `.venv` on the target; do not copy the desktop's virtual environment.
-Use the server account's own home directory rather than paths under the desktop
-user's home. The account must own and be able to write its profiles, history,
-artifacts, and browser preferences.
-
-### 2. Install the runtime and Brave
-
-Use a regular, non-root account for running the application. Install Python 3.10+
-and the native stable Brave package using
-[Brave's official Linux instructions](https://brave.com/linux/). Install Brave
-before unattended deployment; the launcher's automatic installer uses sudo and
-may prompt interactively.
-
-From the copied repository root, recreate the Python environment:
+1. Copy the source, `pyproject.toml`, `requirements.txt`, `uv.lock`, and `config/`.
+   Transfer ignored account manifests, schedules, and `.env` credentials separately.
+2. Recreate the environment with `uv sync --locked --link-mode copy` (or the pip commands above),
+   then run `python -m camoufox fetch` as the account that will run the workflows.
+3. For driver tasks, create each account with
+   `python -m zepuppeteer createProfile PROFILE --browser camoufox` and log in.
+   To transfer existing Camoufox sessions, stop browsers on both machines before
+   copying `profiles/<id>/camoufox/`; verify or renew the login on the destination.
+4. For human tasks, install the desktop extra and local OCR described below.
+   Both modes use `profiles/<id>/camoufox/`; neither requires Brave or resolves
+   `brave_browser_displayName` for Colab workflows.
+5. Install WireGuard / Xray prerequisites if VPN routing is configured. Configure
+   the server user's own desktop environment, sudo access, and Telegram credentials.
+6. Preview the schedule, then run one profile before enabling unattended operation:
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y curl ca-certificates wireguard-tools iproute2 util-linux procps
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e .
-brave-browser --version
+python -m zepuppeteer run --workflow colab_driver --profile acc-5 --dry-run
+python -m zepuppeteer run --workflow colab_driver --profile acc-5
+python -m zepuppeteer schedule --dry-run
+python -m zepuppeteer schedule --once --no-install
 ```
 
-Alternatively, install `uv` on the server and run `uv sync --locked`. A separate
-`playwright install` browser download is not needed: this project uses installed
-Brave. Use `--executable /path/to/brave-browser` if it is not discoverable on PATH.
-
-### 3. Recreate or transfer the correct Brave profiles
-
-With `brave_browser_displayName` configured, discovery looks in the **server
-account's** `~/.config/BraveSoftware/Brave-Browser/Local State`. It does not use
-the copied repo's `src/` browser data for that account. Create a Brave profile
-with the exact configured display name, such as `AI-acc5`; the internal folder
-may be `Profile 1`, `Profile 2`, or another number on the new machine. The code
-resolves the name automatically. Keep `acc-5` as the repository folder ID.
-
-If transferring browser data, close Brave and stop workflows on both machines
-before taking a backup/copy. Preserve the user-data root's `Local State` together
-with the selected internal profile directories. Exclude the machine-specific
-`SingletonLock`, `SingletonSocket`, and `SingletonCookie` files from the copy;
-a copied lock referencing the old hostname can block startup. Never remove locks
-from a browser that is still running. Do not merge a copied profile over a live
-or unrelated server profile.
-
-**Copying the profile directory does not guarantee that Google login sessions
-will work on another machine.** The launcher preserves Brave's normal password
-store selection, but it does not transfer, create, or unlock the desktop keyring.
-Provide the appropriate keyring backend and user D-Bus session on the server,
-and plan to log in interactively again if the copied session is unreadable or
-expired. Chromium's backend selection and fallback behavior are documented in
-[Linux Password Storage](https://chromium.googlesource.com/chromium/src/+/main/docs/linux/password_storage.md).
-Do not add `--password-store=basic` or `--use-mock-keychain` as a migration workaround.
-
-### 4. Browser changes applied automatically on the server
-
-These behaviors are in `zepuppeteer/brave.py` and the runner; they do not need
-to be recreated manually through Brave's settings UI:
-
-| Change | Server behavior and persistence |
-| --- | --- |
-| Blank startup | Before launch, the selected profile's `Preferences` gets `session.restore_on_startup = 5`, `profile.exit_type = "Normal"`, and `pinned_tabs = []`. Previous/pinned tabs are not restored. Cookies and saved logins are retained. These preferences also affect later manual launches. |
-| Preference backup | Before the first change, the original file is saved beside it as `Preferences.before-zepuppeteer-startup`. The server creates its own backup; later launches do not overwrite it. |
-| Restore prompt | Launch arguments include `--no-first-run` and `--hide-crash-restore-bubble`. |
-| Profile selection | The launcher passes the resolved user-data root and `--profile-directory` for the selected profile. |
-| Desktop keyring | Playwright's `--password-store=basic` and `--use-mock-keychain` defaults are filtered out. The actual backend must still be available to the server user. |
-| GNOME schema fix | On Linux, if `/usr/share/glib-2.0/schemas/gschemas.compiled` exists, the browser receives `GSETTINGS_SCHEMA_DIR=/usr/share/glib-2.0/schemas`. This applies only to the launched process; no system schema file is patched. Install the server's normal desktop schema packages if needed rather than copying the desktop's compiled cache. |
-| Chromium sandbox | It stays enabled. Run as a normal user on a host that permits sandboxed Brave; do not run the workflow with sudo. |
-| Browser setup | The context installs the `navigator.webdriver` override for documents and tolerates tabs/frames closing or navigating during startup. |
-
-The selected browser data must be closed before launch. Profiles sharing a
-user-data root must run sequentially; do not schedule overlapping processes for
-that root. The project uses a local debugging pipe, so no inbound DevTools port
-needs to be exposed.
-
-### 5. Choose headless execution or provide an interactive desktop
-
-For a server without a display, use `--headless` for workflow execution. For
-initial Google login, MFA, runtime connection, or other manual attention, provide
-an interactive desktop session, such as a remote desktop, and open Brave as the
-same account that will run the workflow. A visible automated run needs a working
-`DISPLAY` or `WAYLAND_DISPLAY`; setting the variable alone does not create a
-display. Playwright also documents
-[headed execution with Xvfb](https://playwright.dev/python/docs/browsers#running-headed).
-
-A headless browser still needs access to the account's keyring/D-Bus session
-when saved credentials depend on it. A cron or service process does not
-automatically inherit the desktop session's environment. Configure the intended
-user, home directory, repository working directory, environment, and writable
-paths explicitly when adding a service. Use the `schedule` command below for
-unattended scheduling; keep it running in that service or a terminal session.
-
-### 6. Configure Colab and Telegram, then verify the migration
-
-The current Colab task reads these account-specific keys from
-`profiles/acc-5/profile.toml`:
-
-```toml
-[profile]
-brave_browser_displayName = "AI-acc5"
-
-[profile.platforms.colab]
-login_username = "account@example.com"
-notebook_url = "https://colab.research.google.com/drive/YOUR_NOTEBOOK_ID"
-notebook_name = "your-notebook.ipynb"
-auto_connect = true
-job_start_timeout_seconds = 300
-```
-
-Use the actual Google account and exact notebook name shown by Colab. The current
-login/runtime selectors expect English account/connection labels. A connected
-Colab runtime is remote service state, not a local Brave preference that can be
-copied. The task checks the selected account, notebook name, and runtime
-connection. With `auto_connect = true`, it opens Additional connection options,
-selects Connect to a hosted runtime, and waits up to 600 seconds (10 minutes) for
-a connection. An already connecting runtime is given time to finish without
-another request.
-Once connected, it clicks Run all and waits for the last code cell to start
-executing. Resolve `NeedsAttention` in the server's interactive session and
-retry as needed.
-
-Recreate `.env` at the copied repository root:
-
-```dotenv
-telegram_bot_token="your-bot-token"
-telegram_chat_id="your-chat-id"
-```
-
-Alternatively, set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` for the server
-process; these override `.env`. Allow outbound HTTPS to Telegram and the Google
-services used by Colab. Copy any required proxy environment settings separately;
-they are not supplied by the browser profile. A task's `NeedsAttention` sends an
-alert with its profile, platform, and description. Look for
-`Telegram alert accepted (message ID: ...)` in the terminal; HTTP/network errors
-are reported separately without replacing the task failure.
-
-Run these checks from the server repository root:
-
-```bash
-source .venv/bin/activate
-python -m zepuppeteer profiles --profile acc-5
-python -m zepuppeteer run --workflow colab --profile acc-5 --dry-run
-python -m zepuppeteer run --workflow colab --profile acc-5 --headless
-python -m zepuppeteer history
-```
-
-Confirm discovery reports the server's intended `user_data_dir`, internal
-`profile_directory`, and `browser_display_name`. Dry run validates discovery and
-the workflow plan; it does not prove login, keyring access, runtime connection,
-or Telegram delivery. Verify a real run and inspect Telegram and failure evidence
-before enabling unattended execution.
+Account configuration stays under `[profile.platforms.colab]`, including
+`login_username`, `notebook_url`, and `notebook_name`. Browser data is local;
+Colab runtimes remain remote service state. Copying browser data does not ensure
+that an existing login will work on another machine.
 
 ## Architecture
 
@@ -268,7 +162,7 @@ flowchart TD
     CLI --> Plan[Load workflow and resolve task modules]
     Profiles --> Runner[Sequential workflow runner]
     Plan --> Runner
-    Runner --> Browser[One persistent Brave context per profile]
+    Runner --> Browser[Camoufox driver context or native Camoufox desktop per profile]
     Browser --> Tasks[Ordered task functions]
     Tasks --> Sites[Website adapters]
     Tasks --> Outputs[Outputs passed to later steps]
@@ -284,7 +178,7 @@ The execution sequence is:
 3. In a dry run, print the plan and exit before creating history, artifacts, or a
    browser. Task modules are imported during validation, so keep module-level code
    free of side effects. Configuration and task code are trusted local inputs.
-4. Check the execution environment and locate or install Brave.
+4. Check the desktop environment and locate or install the selected browser.
 5. Create a history record with pending entries for every selected profile and
    step. Open a persistent browser context for the first profile.
 6. Run its tasks in order, pass declared outputs to dependent steps, and commit
@@ -305,16 +199,21 @@ config/
   groups.toml                  # Named profile selections
   workflows/
     demo.toml                  # Runnable two-step workflow
-    colab.toml                 # Connect a Google Colab runtime and start execution
-    colab_runtime_keep_alive.toml # Perform one action on an existing Colab runtime
-    colab_stop_runtime.toml    # Disconnect and delete the configured Colab runtime
-    colab_session.toml         # Start, keep alive for two hours, then stop Colab
+    colab_driver.toml          # Camoufox + Playwright Colab startup
+    colab_driver_runtime_keep_alive.toml # Perform one action on an existing Colab runtime
+    colab_driver_stop_runtime.toml    # Disconnect and delete the configured Colab runtime
+    colab_driver_session.toml         # Start, keep alive until stop_time, then stop Colab
+    colab_human.toml           # Screenshot-based Run all startup
+    colab_human_session.toml   # Native desktop startup, activity, and #cleanup shutdown
+    colab_human_runtime_keep_alive.toml # Save or scroll and focus a cell through the desktop
+    colab_human_stop_runtime.toml # Interrupt, run #cleanup, and disconnect visually
     kaggle.toml                # Open and inspect Kaggle notebook editors
 examples/
   profile.toml                 # Optional profile metadata template
   demo_task.py                 # Original single-file task example
   schedule.json                # JSON schemes and per-profile schedule overrides
-  colab_session_schedule.json   # Schedule a complete two-hour Colab session
+  colab_driver_session_schedule.json   # Schedule a bounded Colab session
+  colab_human_session_schedule.json # Schedule a screenshot-based Colab session
 zepuppeteer/
   __main__.py                  # python -m zepuppeteer entry point
   cli.py                       # Commands, validation, environment setup
@@ -324,8 +223,10 @@ zepuppeteer/
   workflows.py                 # Workflow schema and task module resolution
   schedule_config.py           # JSON schedule validation and timezone-aware recurrence
   scheduler.py                 # Persistent due times and sequential scheduled execution
-  brave.py                     # Brave lookup, installation, launch options, init script
+  camoufox_browser.py          # Camoufox discovery, Firefox launch config, VPN options
+  brave.py                     # Brave lookup and native profile/network helpers
   runner.py                    # Workflow and legacy task execution
+  desktop.py                   # Native Camoufox, X11 window focus, screenshots, mouse/keyboard
   notifications.py             # Telegram alerts for NeedsAttention failures
   state.py                     # SQLite history and read-only queries
   profile_transfer.py          # Existing verified profile import/export logic
@@ -337,15 +238,23 @@ zepuppeteer/
     demo/
       fill_form.py             # Submit a form; save and return a report
       verify_result.py         # Consume and verify the preceding task's report
-    colab/
+    colab_driver/
       start_runtime.py         # Verify the notebook, connect its runtime, and Run all
       runtime_keep_alive.py    # Perform one keep-alive action on an active runtime
       stop_runtime.py          # Stop the runtime and verify disconnection
+    colab_human/
+      start_runtime.py         # Visually run #config and numbered training cells
+      runtime_keep_alive.py    # Visually save or inspect resources without editing code
+      stop_runtime.py          # Visually interrupt, run #cleanup, and disconnect
+      session.py               # Account settings and cell-marker plans
+      screen.py                # Local OCR and supplied button-image matching
+      ocr.py                   # Explicit screen-based Colab interaction rules
+      src/                     # User-provided button and status PNG reference images
     kaggle/
       open_notebook.py         # Verify a notebook's account, name, and session
 scripts/                       # Profile transfer and password utility entry points
 src/utils.py                   # Existing AES-GCM password helpers used by scripts
-profiles/                      # Local account metadata and Brave data; ignored by Git
+profiles/                      # Account metadata and separate browser data; ignored by Git
 schedules/                     # Local JSON schedules; ignored by Git
 data/                          # Local SQLite history; ignored by Git
 artifacts/                     # Local task output and evidence; ignored by Git
@@ -362,6 +271,52 @@ Configuration files and examples live in this checkout; when running from anothe
 working directory, supply the appropriate directory/path flags.
 
 ## Profiles and browser data
+
+### Camoufox profiles for Colab workflows
+
+Driver runs, schedules, and legacy Playwright tasks store each account in
+`profiles/<id>/camoufox/` and read the same `profiles/<id>/profile.toml` manifest.
+Use `createProfile PROFILE --browser camoufox` for the initial login and
+`openProfile PROFILE` to renew it. `profiles --browser camoufox`
+lists initialized driver profiles and their paths without opening a browser;
+accounts without a `camoufox/` directory are omitted. `brave_browser_displayName`
+and `profile_directory` continue to select Brave data for manual Brave sessions and
+are ignored by both Colab workflow modes. Neither browser copies or rewrites the other's
+saved sessions. Firefox's profile lock prevents concurrent use of a driver profile.
+
+Each driver profile generates its device fingerprint once and saves it in
+`profiles/<id>/camoufox/fingerprint.json`. Profile creation, manual reopening,
+scheduled workflows, and regular driver runs reuse that same identity. Different
+profiles generate their own identities. Existing Camoufox profiles get this file
+on their next launch; their cookies and login data are retained.
+The saved GPU is passed directly to Camoufox, avoiding a separate browser window
+to inspect the host GPU before the workflow starts.
+
+Back up `fingerprint.json` together with the rest of the Camoufox profile. An
+unreadable, invalid, or incompatible fingerprint stops the launch instead of
+silently generating a replacement. Restore the saved file if it becomes damaged.
+The identity remains pinned across browser restarts; browser-version updates and
+changes to the host OS, hardware, or display can still affect reported values.
+Moving a fingerprint to a different OS is rejected. Dry runs create no fingerprint.
+
+Remove a Camoufox profile after closing its browser:
+
+```bash
+.venv/bin/python -m zepuppeteer removeProfile PROFILE --browser camoufox --dry-run
+.venv/bin/python -m zepuppeteer removeProfile PROFILE --browser camoufox
+```
+
+`remove-profile` is an alias. Removal deletes `profiles/<id>/camoufox/`, including
+cookies, saved sessions, and `fingerprint.json`. It preserves `profile.toml`,
+Brave data, other accounts, history, and schedule files. The command refuses an
+active or unrecognized browser lock and needs no installed browser or display.
+If the filesystem rejects directory renames with `Invalid cross-device link`,
+removal deletes the selected profile in place and removes its lock file last.
+Dry runs only preview the directory; running removal again reports it already
+absent. Disable scheduled runs for the account before removing it, because a
+later driver run can recreate its browser data with a new fingerprint.
+
+### Brave profiles for manual sessions
 
 The recommended managed layout matches the import/export utilities:
 
@@ -391,6 +346,47 @@ installed Brave browser's user-data root if missing, or reopens the matching
 profile if it already exists. Other Brave profiles and settings are preserved.
 Without a display-name setting, it initializes or reopens the account's local
 `src/` data. Existing flat browser data also keeps its original location.
+
+`createProfile` opens regular Brave using the same native launcher as
+`openProfile PROFILE --browser brave`, without Playwright control or automation
+launch flags. Configured VPN routing remains active throughout the manual login session.
+
+Before opening Brave, `createProfile` saves these privacy defaults:
+
+| Setting | Value |
+| --- | --- |
+| Trackers & ads blocking | Aggressive |
+| Block fingerprinting | Enabled (Brave's standard protection) |
+| Reduce language fingerprinting | Enabled |
+| Cookies | Allow first-party and third-party cookies, including storage needed for Colab output |
+| Startup | Open New Tab; do not restore previous or pinned tabs |
+| Warn before closing a window with multiple tabs | Disabled; close all its tabs without confirmation |
+
+These defaults apply to new profiles and existing profiles reopened with
+`createProfile`, and persist for later manual and automated launches.
+Close all Brave windows sharing its data root first. Startup settings and the
+pinned-tab list are reset; cookies, saved logins, site exceptions, and unrelated
+preferences are retained. This disables Brave's multi-tab confirmation; a site's
+own unsaved-work dialog or a download warning can still appear.
+The original preferences are backed up once
+as `Preferences.before-zepuppeteer-privacy` beside `Preferences`; any earlier
+`Preferences.before-zepuppeteer-shields` backup is retained. A dry run does not
+change preferences or create backups.
+
+Profile creation installs no extensions and adds no user-agent, GPU, or screen
+spoofing. Keep extensions minimal; existing extensions are preserved. Keep Brave
+updated through the operating system's package manager: browser updates are
+system-wide and are not performed during profile creation. On Ubuntu/Debian,
+update the installed stable Brave package with:
+
+```bash
+sudo apt-get update
+sudo apt-get install --only-upgrade brave-browser
+```
+
+Separate profiles isolate stored sessions but still share the machine and may
+share an IP address. These privacy defaults do not guarantee independent device
+identities or acceptance by a website's sign-in checks.
 
 Log in to the required websites in the browser, complete any MFA, then close the
 browser to finish. Subsequent workflows using `--profile acc-5` reuse that browser
@@ -445,22 +441,26 @@ example with `os.environ[settings["password_env"]]`. The framework does not log 
 to websites automatically. Listing profiles and printing a dry-run plan omit
 settings contents. Other metadata is left untouched.
 
-For manual logins in an existing profile, launch regular Brave directly:
+For manual logins in an existing driver profile, open Camoufox:
 
 ```bash
 python -m zepuppeteer openProfile acc-5
-# Print the resolved browser command without launching it:
+# Preview the selected browser and saved profile without launching:
 python -m zepuppeteer openProfile acc-5 --dry-run
+# Open the account's separate Brave data for a manual session:
+python -m zepuppeteer openProfile acc-5 --browser brave
 ```
 
-`openProfile` (alias `open-profile`) uses the account's existing browser data and
-opens a normal Brave window. Log in to the websites you need, then close Brave
-before running workflows. VPN-enabled profiles use their configured VPN for
-the entire browser session, including manual logins; close all Brave windows
-sharing that data root before opening one. For profiles without VPN routing,
-an already-running instance can open the new window and return immediately.
+`openProfile` (alias `open-profile`) defaults to a visible Camoufox window using
+the account's existing `camoufox/` data. Log in to the websites you need, then
+close the browser before running workflows. VPN-enabled profiles use their
+configured VPN for the entire browser session, including manual logins.
+With `--browser brave`, close all Brave windows sharing that data root before
+opening one. For Brave profiles without VPN routing, an already-running instance
+can open the new window and return immediately.
 Use `--profiles-dir PATH` or `--executable PATH`
-as needed. Missing profiles or browser data must first be set up with `createProfile`.
+as needed. Missing Camoufox data must first be set up with
+`createProfile PROFILE --browser camoufox`; use `createProfile PROFILE` for Brave.
 
 To open a named profile from the installed Brave browser on Ubuntu, set:
 
@@ -571,6 +571,7 @@ timeout_seconds = 10
 | --- | --- | --- |
 | `name` | Workflow identifier | TOML filename stem |
 | `on_profile_failure` | `continue` with the next profile, or `stop` the run | `continue` |
+| `parameters` | Named workflow parameters and their default values | Empty table |
 | `steps[].task` | Module below `zepuppeteer.tasks`, such as `demo.fill_form` | Required |
 | `steps[].id` | Unique step identifier; required to distinguish repeated uses of one task | Task name |
 | `steps[].params` | JSON-compatible task parameters | Empty table |
@@ -579,11 +580,46 @@ timeout_seconds = 10
 | `steps[].retries` | Additional attempts after the first failure | `0` |
 | `steps[].retry_safe` | Explicit declaration that repeating this task is safe | `false` |
 | `steps[].retry_delay_seconds` | Nonnegative delay between attempts | `1` |
+| `steps[].always_run` | Run cleanup after a live workflow's failure or cutoff | `false` |
+| `steps[].wait_until_stop` | Treat reaching the cutoff as normal completion for a timed waiting step | `false` |
 
 Unknown workflow and step options are rejected to catch spelling mistakes.
 Dependencies must point to earlier steps; execution follows the listed order.
 Only the declared source's outputs are passed as inputs. Multiple steps may use
 the same task with different IDs and parameters.
+
+Declare workflow inputs in a top-level `[parameters]` table. Refer to one from
+a step with `{ parameter = "NAME" }`; the value keeps its JSON type. For example,
+`colab_driver_session.toml` declares and uses its timing inputs like this:
+
+```toml
+[parameters]
+keep_alive_every_minutes = [15, 15]
+task_number = { default = "random", choices = [1, 2, 3, 4, 5, "random"] }
+
+[[steps]]
+id = "keep_alive"
+task = "colab_driver.runtime_keep_alive"
+timeout_seconds = 691200
+wait_until_stop = true
+
+[steps.params]
+every_minutes = { parameter = "keep_alive_every_minutes" }
+task_number = { parameter = "task_number" }
+```
+
+Parameter references work within nested step values. The optional numeric
+`multiply` and `add` fields calculate `value * multiply + add`; these can calculate
+a derived numeric value when a workflow needs one. The scheduler passes
+named values through its task's `params` object. Omitted inputs use the TOML
+defaults, including for manual runs. Unknown inputs and references are rejected,
+and supplied inputs must match their defaults' types (integers and floats are
+both accepted for numeric defaults).
+
+A parameter can declare `{ default = VALUE, choices = [...] }` to accept only
+the listed values. Choices can mix types, so `task_number` accepts integer
+actions `1`–`5` or the string `"random"`. Choice matching also checks types;
+booleans and fractional numbers are not accepted as task numbers.
 
 A retry declaration must include `retry_safe = true`. For example, a read-only
 report lookup could use `retries = 2` and `retry_delay_seconds = 5`. For operations
@@ -646,7 +682,7 @@ existing profiles to them:
     "schemes": {
         "standard": {
             "tasks": {
-                "colab.start_runtime": {
+                "colab_driver.start_runtime": {
                     "type": "daily",
                     "at": "09:00",
                     "timeout_seconds": 1200
@@ -659,15 +695,17 @@ existing profiles to them:
                 "weekly_kaggle": {
                     "workflow": "kaggle",
                     "type": "weekly",
-                    "days": ["monday"],
-                    "at": "12:00"
+                    "start_day": "monday",
+                    "start_time": "12:00",
+                    "stop_day": "monday",
+                    "stop_time": "13:00"
                 }
             }
         },
         "light": {
             "timezone": "Europe/London",
             "tasks": {
-                "colab.start_runtime": {
+                "colab_driver.start_runtime": {
                     "type": "interval",
                     "every_hours": 24,
                     "timeout_seconds": 1200
@@ -680,7 +718,7 @@ existing profiles to them:
         "account-2": {
             "scheme": "standard",
             "overrides": {
-                "colab.start_runtime": {"at": "18:00"},
+                "colab_driver.start_runtime": {"at": "18:00"},
                 "kaggle.open_notebook": {"enabled": false}
             }
         },
@@ -715,46 +753,115 @@ delivery failures do not change task results or suspension behavior. Restart the
 scheduler after editing these settings; notification-only changes preserve due
 times. Normal `run` commands retain their existing attention alerts.
 
-### Viewing the scheduler from Telegram
+### Receiving commands from Telegram
 
-The continuous `schedule` command also listens for read-only bot commands when
-`telegram_bot_token` and a **numeric** `telegram_chat_id` are configured in `.env`
-or their environment variables. Start the scheduler, open your bot in Telegram,
-and send `/help` (or `/start`):
+Configure `telegram_bot_token` and a **numeric** `telegram_chat_id` in `.env`
+or their environment variables. Long-running `run`, `schedule` (including
+`--once`), `createProfile`, `openProfile`, `vpnCheck`, and legacy commands listen
+while they execute. Dry runs, profile listings, and history queries do not start
+listeners. Commands are independent of the `telegram_updates` notification flags.
+
+To keep the bot available while no browser workflow or scheduler is running:
+
+```bash
+python -m zepuppeteer bot
+```
+
+This command requires no browser installation, display, Playwright session, or
+schedule file. It can report saved state and launch workflows on the configured desktop on demand.
+The workflow's browser and the project's dependencies must be installed before requesting a
+workflow. Use `/help` (or `/start`) in your configured Telegram chat:
 
 | Telegram command | One-line explanation |
 | --- | --- |
-| `/schedules` | List the active profiles, scheme assignments, and task timing/tolerance settings. |
-| `/history` | Show the last ten completed scheduler attempts with start/finish times, results, and errors. |
-| `/upcoming` | Show each task's next saved due time, in due-time order, with running and suspended tasks identified. |
-| `/status` | Show which configured tasks are running, waiting, due, or suspended. |
-| `/help`, `/start` | Show the available bot commands. |
-| `/schedules PROFILE` | List schedules only for one profile directory name; profile names containing spaces are supported. |
-| `/history PROFILE` | Show recent scheduler attempts only for that profile. |
-| `/upcoming PROFILE` | Show upcoming tasks only for that profile. |
-| `/status PROFILE` | Show the current task status only for that profile. |
+| `/ping` | Check that the command listener is online. |
+| `/status [PROFILE]` | Show active app processes and current or last-recorded scheduler state. |
+| `/schedules [PROFILE]` | Show active schedule definitions or the most recently registered definitions. |
+| `/history [PROFILE]` | Show the last ten completed scheduler and workflow attempts. |
+| `/upcoming [PROFILE]` | Show each task's next saved time, labelled as historical when the scheduler is offline. |
+| `/run WORKFLOW PROFILE` | Queue a configured workflow for one enabled profile, using its installed browser on the configured desktop. |
+| `/stop REQUEST_ID` | Cancel a pending request or gracefully stop a running Telegram workflow. |
+| `/stop` | Stop the current Telegram workflow, or cancel the next pending request if none is running. |
+| `/requests` | Show the last ten Telegram workflow requests and their IDs and statuses. |
+| `/help`, `/start` | Show available bot commands. |
 
-The listener responds only in the configured chat. It exposes schedule identities,
-timings, statuses, and errors; task parameters, profile settings, and credentials
-are omitted. These commands work independently of the `telegram_updates` push
-notification flags, so turning all three flags off still allows requested
-status replies. Commands do not run tasks, edit schedules, or clear suspensions.
-The listener remains responsive while browser tasks execute and retries temporary
-Telegram failures without stopping the scheduler. Long replies are split into
-multiple messages so schedule entries are retained.
+Profile filters on queries support names containing spaces. Quote names in
+execution commands, for example `/run demo "account one"`. Workflow arguments
+must be names from `config/workflows/`; arbitrary file paths and shell commands
+are not accepted. `/stop` controls only workflows started through this bot,
+not unrelated manual jobs or the scheduler itself. Starting a workflow does not
+change schedule due times or clear suspensions. Requests run sequentially;
+Browser profile locks prevent reuse of browser data that is busy.
+A completion reply reports the result; `/requests` remains available if delivery
+fails. Child-process logs are saved in `data/telegram-requests/REQUEST_ID.log`
+(next to the app database), and normal history/artifacts are retained.
 
-The scheduler must stay running for the bot to answer. Dry runs and `--once`
-do not start a command listener. Use one scheduler command listener per bot token;
-the listener uses Telegram's [getUpdates API](https://core.telegram.org/bots/api#getupdates),
-which cannot be used while a webhook is configured for that bot. Webhooks are
-not removed automatically. Incoming update offsets persist in SQLite to avoid
-replaying handled commands after a restart.
+Only the configured chat receives replies or can submit workflow requests;
+messages from bots are ignored. For a group chat, this authorizes its human
+members, so use a private chat if commands should be yours alone. Replies omit
+profile settings, task parameters, stored credentials, and task outputs.
+
+Processes started from the same installation share the app database automatically.
+Use the same profiles and config directories for each process. These default to
+`./profiles` and `./config` and can be set with `--profiles-dir` and `--config-dir`.
+One local process polls
+per token; other live processes wait and take over when the owner exits. If a
+request is executing when its listener stops, that request is stopped and marked
+interrupted, rather than automatically replayed. The standalone `bot` process
+is the recommended persistent listener. Heartbeats expire after 15 seconds;
+a dead process is then no longer shown as active. Reading saved state never
+recovers, executes, or reschedules tasks.
+
+If every listener is stopped, immediate Telegram replies are impossible.
+[Telegram retains unreceived updates for at most 24 hours](https://core.telegram.org/bots/api#getting-updates).
+On restart, pending query messages receive current results with a delayed-command
+notice. Start/stop messages more than five minutes old are rejected with a
+request to resend them; queued workflows also expire after five minutes.
+Persisted offsets and command receipts prevent handled commands from creating
+duplicate workflow requests or a retried `/stop` from stopping a different job.
+Browser actions interrupted by a crash are marked interrupted and never replayed
+automatically. A reply can be delivered again if the process stops between
+sending it and saving its Telegram offset.
+
+The listener uses Telegram's [getUpdates API](https://core.telegram.org/bots/api#getupdates).
+A webhook or a separate external poller for the same token prevents this from
+working. Webhooks are not removed automatically. Temporary transport failures
+retry without stopping browser tasks; error logs omit the bot token.
+
+For automatic restart on Linux, edit the paths and `DISPLAY` in
+`examples/zepuppeteer-bot.service` for your desktop/VNC session. Add its
+`XAUTHORITY` and session environment if required, then install it as a **user** service:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp examples/zepuppeteer-bot.service ~/.config/systemd/user/zepuppeteer-bot.service
+systemctl --user daemon-reload
+systemctl --user enable --now zepuppeteer-bot.service
+systemctl --user status zepuppeteer-bot.service
+```
+
+The template runs `.venv/bin/python` from the repository directory so `.env`,
+configuration, and SQLite state resolve consistently. It restarts after exits
+and crashes while the user service manager is running. For a server that must
+keep listening after logout, enable lingering for the intended account:
+
+```bash
+sudo loginctl enable-linger "$USER"
+```
+
+The host must remain powered on and have network access. To inspect logs or stop
+and disable the listener:
+
+```bash
+journalctl --user -u zepuppeteer-bot.service -f
+systemctl --user disable --now zepuppeteer-bot.service
+```
 
 Scheduler attempt history is saved in `data/runs.sqlite` alongside workflow
 history, including failures before a browser or workflow could start. This new
 history starts when this feature is installed; older workflow history remains
-available through the CLI `history` command. Bot queries cover only the active
-configuration and selected profiles. `/upcoming` shows the next occurrence per
+available through the CLI `history` command. An active scheduler reports its selected configuration; a standalone listener
+reports saved entries in its shared state database. `/upcoming` shows the next occurrence per
 task, rather than predicting later interval times that depend on future task
 completion and sampled tolerance. A running task's next due time is provisional
 until it finishes; suspended tasks have no eligible run until scheduler restart.
@@ -798,12 +905,12 @@ by the clock-change gap. Intervals measure elapsed time independently of local
 clock changes.
 
 A task key normally names an existing module under `zepuppeteer.tasks`, such as
-`colab.start_runtime`. To use your own schedule ID, add a `task` field:
+`colab_driver.start_runtime`. To use your own schedule ID, add a `task` field:
 
 ```json
 {
     "morning_colab": {
-        "task": "colab.start_runtime",
+        "task": "colab_driver.start_runtime",
         "type": "daily",
         "at": "09:00",
         "timeout_seconds": 1200,
@@ -816,13 +923,19 @@ Place that entry inside a scheme's `tasks` object. Direct tasks accept `params`,
 `timeout_seconds` (default 120), `retries` (default 0), `retry_safe` (default
 false), and `retry_delay_seconds` (default 1), with the same validation as workflow
 steps. Retries require `"retry_safe": true`. Use `"workflow": "kaggle"` or a TOML
-path to schedule a complete ordered workflow instead; its parameters, timeouts,
-and retries belong in that workflow TOML. A task entry must choose either a
+path to schedule a complete ordered workflow instead. Workflow entries accept
+`params` keyed by the names declared in the TOML's `[parameters]` table, for
+example `"params": {"keep_alive_every_minutes": [8, 15]}`. Omitted inputs keep their
+TOML defaults. Step settings and retries belong in the workflow TOML.
+A task entry must choose either a
 direct task or a workflow. Schedule a whole workflow when steps pass outputs to
 one another; independently scheduled tasks do not share step outputs.
 
-Overrides replace individual fields on an existing task. A `params` override
-replaces the entire parameters object. When changing `type`, provide all timing
+Overrides replace individual fields on an existing task. For direct tasks, a
+`params` override replaces the entire parameters object. For workflows, profile
+overrides merge named parameters, preserving other scheme and TOML defaults.
+Nested parameter values are replaced as a whole. Unknown workflow parameters
+are rejected. When changing `type`, provide all timing
 fields for the new type; inherited fields for the old type are removed. Unknown
 fields, profiles, schemes, task overrides, duplicate JSON keys, invalid times,
 and invalid enabled task modules fail validation before any browser launches.
@@ -833,7 +946,7 @@ Preview the resolved configuration and next due times first:
 
 ```bash
 python -m zepuppeteer schedule --dry-run
-python -m zepuppeteer schedule --headless --no-install
+python -m zepuppeteer schedule --no-install
 ```
 
 The default file is `./schedules/schedule.json`. Pass `--schedule PATH` to select
@@ -846,7 +959,7 @@ it after editing the JSON or workflow files. Ctrl+C stops it and closes the acti
 browser. For one scan of currently due work, then exit:
 
 ```bash
-python -m zepuppeteer schedule --schedule ./schedules/schedule.json --once --headless --no-install
+python -m zepuppeteer schedule --schedule ./schedules/schedule.json --once --no-install
 python -m zepuppeteer history
 ```
 
@@ -858,7 +971,21 @@ success, otherwise the error description). A `NeedsAttention` failure includes
 its exact message. Results appear in the workflow summary's `results` object,
 per-step execution history, and the scheduler's JSON result output.
 
-**Any failed task is suspended for that profile until the scheduler restarts.**
+**When a task confirms that the browser needs sign-in, all automated tasks for that
+profile pause across workflows and restarts.** The detecting step fails. Each
+remaining step, including cleanup, and each step in later due workflows is
+recorded as skipped. Each skip queues its own Telegram message with the profile,
+workflow, step, task, and reason, even when optional schedule updates are off.
+The runner also queues an alert when it first detects sign-out. Undelivered
+alerts are retried by subsequent workflows, the scheduler, or the standalone bot.
+
+Open the affected browser profile manually and sign in. Then run
+`python -m zepuppeteer resume-profile PROFILE`. The command clears the pause in
+the app database. Future tasks are eligible at their next due time.
+Skipped occurrences stay in history. Other profiles continue independently.
+
+**Other failed tasks outside a scheduled stop window are suspended for that
+task and profile until the scheduler restarts.**
 The scheduler makes no immediate retry, even if the task/workflow config enables
 `retries`. Later intervals cannot rerun it. Another schedule entry or workflow
 containing the same failed task module is also suspended for that profile.
@@ -870,7 +997,7 @@ Dry-run output includes `suspended` and the last error/status without clearing
 suspensions. Cancelling a run does not suspend tasks.
 
 Due times, last attempts, last successful completions, and results persist in
-`data/runs.sqlite` (override with `--state-db`), keyed by the absolute configuration
+`data/runs.sqlite`, keyed by the absolute configuration
 file path, profile ID, and task ID. Keep the same paths and database to preserve
 timers across restarts. On restart, overdue work runs
 once rather than replaying every missed occurrence. On first activation, a
@@ -888,32 +1015,266 @@ artifact directory are retained, with a new attempt directory for the resumed
 step. If the workflow finished just before shutdown, its saved result is reused.
 `--dry-run` marks unfinished jobs with `"resuming": true` and `"due": true`.
 
-Progress is saved between steps, not inside a task: an interrupted step can repeat
-website actions that happened before its result was saved. For example, an
-interrupted keep-alive window starts its full duration again. Successful
-completion sets interval timing from the completion time, reusing the originally
-chosen interval and tolerance after a restart. Failed attempts retain their
-chosen next due time but remain suspended until restart; failed workflows do not
-resume their steps automatically.
+Progress is saved between steps. A resumed step can repeat website actions that
+happened before its result was saved, but its stop deadline never moves. Daily
+workflow entries require `start_time` and `stop_time`. Weekly workflow entries
+also require `start_day` and `stop_day`. Times use the scheme's timezone. A daily
+stop clock before or equal to its start clock belongs to the following day;
+weekly stop days can cross the week boundary. The original occurrence and its
+absolute stop timestamp are committed before any browser work starts.
+
+Recovery checks each workflow independently against its original `stop_time`.
+If its execution window is still open, it resumes the interrupted step, retains
+completed steps and their outputs, and keeps the original cutoff. Failed
+attempts remain retryable at the scheduler poll interval. During an uninterrupted
+run, the cutoff ends timed workload and allows the normal Colab shutdown step.
+
+If the cutoff has already passed at recovery, the workflow's remaining tasks
+still resume from their checkpoints. A Telegram notice says that the named
+workflow could not finalize properly before its stop time. Completed tasks are
+not repeated. An expired keep-alive window completes immediately instead of
+starting another timer, then later tasks, including `colab_driver.stop_runtime`, run.
+A successful overdue recovery is recorded as `completed_late`; a failed recovery
+remains `unfinished`. Other workflows continue recovering independently.
+
+A missed-cutoff occurrence always produces a Telegram `workflow_unfinished`
+notification, even if the ordinary notification flags are disabled. Overdue
+recovery queues its notice before executing remaining tasks. Failed Telegram
+delivery stays queued and retries after network recovery or another restart.
+Delivery acknowledgments persist, preventing the same occurrence's notice from
+being sent again on each recovery. Configure the bot token and chat ID as described above. A fully
+completed occurrence is not reported as unfinished merely because the scheduler
+restarted later.
 
 On Linux, an exclusive lock prevents multiple schedulers using the same state
-database. Use the same database for schedules sharing browser data, and continue
-to avoid overlapping manual/workflow processes against that data. The scheduler
-runs while its process is alive; use a background service configured to start at
-boot when it must restart automatically after a machine reboot. Keep the repository,
-profile data, and state database on persistent storage. `--dry-run` reads state
-without creating directories,
-changing due times, writing history, installing Brave, or opening browsers.
+database. Keep the repository, profile data, and SQLite database on persistent
+storage. `--dry-run` reads state without creating directories, changing due times,
+writing history, installing browsers, or opening windows. Its preview includes
+`stop_at`, `expired`, and `resuming`.
 
-## Google Colab task
+### Automatic scheduler startup after reboot
 
-`colab.start_runtime` starts notebook execution. Its implementation is
-`zepuppeteer/tasks/colab/start_runtime.py`, with website navigation in
+The installer initializes the app database as the service user, then creates a
+systemd user service using this repository's virtual environment. It enables user lingering with
+`loginctl`, so the service starts at boot without a login session. It restarts
+after process crashes and runs visible browser windows on the configured desktop without a terminal. The complete
+boot setup is included in the installer; no additional Python packages are
+needed. Linux must provide `systemctl` and `loginctl`. Preview it first:
+
+```bash
+.venv/bin/python scripts/install_scheduler_service.py --schedule schedules/pearl_worker.json --user-service
+.venv/bin/python scripts/install_scheduler_service.py --schedule schedules/pearl_worker.json --user-service --install
+systemctl --user status zepuppeteer-scheduler.service
+journalctl --user -u zepuppeteer-scheduler.service -f
+```
+
+Run the install command from the repository root in your desktop or VNC terminal.
+The generated service captures `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`,
+`XDG_RUNTIME_DIR`, and `DBUS_SESSION_BUS_ADDRESS` when set. Rerun the installer
+from that session if these values change. VNC or the desktop must be available
+when browser work starts; lingering alone does not start a desktop. It writes
+`~/.config/systemd/user/zepuppeteer-scheduler.service`, enables it at boot, and starts
+or restarts it. The generated example is `examples/zepuppeteer-scheduler.service`;
+rerun the installer after moving the repository or changing the service's schedule
+path. Edits to the JSON schedule take effect when the service restarts:
+
+```bash
+systemctl --user restart zepuppeteer-scheduler.service
+systemctl --user disable --now zepuppeteer-scheduler.service
+```
+
+A system-wide installation is also available with `sudo` and `--install` without
+`--user-service`; it writes `/etc/systemd/system/zepuppeteer-scheduler.service`.
+User lingering may require administrator authorization on some distributions.
+
+Inside Lightning Studios, the same installer also registers a managed block in
+`~/.lightning_studio/on_start.sh`, which Lightning runs whenever the Studio
+launches ([on-start actions documentation](https://lightning.ai/docs/platform/build/ai-studio/on-start-actions)).
+The block restores lingering and starts the existing scheduler service, covering
+boots that recreate system-owned service settings. Existing startup commands are
+preserved, and the original file is backed up as `on_start.sh.before-zepuppeteer`.
+Reinstalling updates the block instead of adding duplicates. The hook checks the
+service with `--start-only`, avoiding a restart if boot already started it. It checks the
+service's persistent enablement link, so `systemctl --user disable --now
+zepuppeteer-scheduler.service` also disables this boot restoration.
+
+The scheduler reconnects the browser to an existing Colab runtime during recovery
+without issuing Run all again. Remote notebook execution and Google login still
+need to be available; the app cannot reconstruct a runtime that Colab has deleted.
+
+## Colab driver and human workflows
+
+The driver implementation in `zepuppeteer/tasks/colab_driver/` uses Camoufox
+through Playwright, with the existing selectors and browser JavaScript. Its workflow names are
+`colab_driver`, `colab_driver_session`, `colab_driver_runtime_keep_alive`, and
+`colab_driver_stop_runtime`. Replace old `colab.*` task references with
+`colab_driver.*` and old `colab*` workflow names with their `colab_driver*`
+counterparts. Profile configuration remains under `profile.platforms.colab`.
+The checked-in schedule examples use the new names. Local schedules must also
+use the new names before a scheduler restart.
+Namespace-only changes preserve saved due times. Resuming an older driver
+checkpoint translates its task names while retaining completed steps and outputs;
+human workflows have separate identities and do not reuse driver checkpoints.
+
+`zepuppeteer/tasks/colab_human/` is a separate implementation. It launches normal
+Camoufox directly, focuses and maximizes the owned native window, and reads local screenshots with OCR and image matching.
+It reuses the Camoufox fingerprint, cookies, and configured VPN from manual setup.
+It uses OS mouse movements, clicks, scrolling, and keyboard input. It never
+starts Playwright, opens a debugging connection, inspects the DOM, reads HTML,
+or injects JavaScript. One human workflow owns the X11/VNC desktop at a time;
+leave that desktop available and do not use it concurrently for other work.
+Wayland-only sessions are not supported by the current desktop controls.
+
+Install its optional dependencies:
+
+```bash
+python -m pip install -e '.[human]'
+# Or use the lockfile and optional extra:
+uv sync --locked --extra human
+```
+
+Human mode uses local Tesseract OCR to read screenshot text, and OpenCV template
+matching to locate user-provided button/status crops. No vision-model endpoint,
+API key, or external inference service is needed. Screenshots stay local.
+Training status text is copied through the native X11 clipboard, using the
+existing `python-xlib` dependency and normal keyboard input.
+
+Install Tesseract normally, or use the rootless Ubuntu/Debian helper (this
+workspace uses the local installation under `data/ocr`):
+
+```bash
+sudo apt-get install tesseract-ocr
+# Alternative when sudo is unavailable:
+python scripts/install_ocr.py
+```
+
+For a custom install destination, set `TESSERACT_CMD` to that installation's
+`usr/bin/tesseract`; its adjacent libraries and English OCR data are detected automatically.
+
+Place your cropped PNG images in `zepuppeteer/tasks/colab_human/src/`. Include the
+button's outline and a little surrounding background, using the same browser
+zoom, desktop scale, and theme as the running browser. Flat, undistinctive crops
+are rejected. The matcher requires one high-confidence match; repeated cell
+buttons are searched only beside the identified cell, never across the whole
+page. No hardcoded button coordinates are used.
+
+The main images are:
+
+| Filename | What to crop |
+| --- | --- |
+| `connect.png`, `reconnect.png` | The disconnected runtime controls; Reconnect also confirms successful shutdown. |
+| `connecting.png` | The runtime is still connecting. |
+| `connected.png` | The green connection checkmark, searched only in the runtime toolbar. |
+| `runtime_view_resources.png` | The View resources entry inside Colab's Runtime menu. |
+| `run_all.png` | The notebook toolbar's Run all control, used for startup. |
+| `cell_details.png` | The tagged cell's three-dot details menu. |
+| `cell_view_output.png` | The View output fullscreen menu entry. |
+| `cell_run.png` | An idle cell's Run control, used for shutdown cleanup. |
+| `cell_running.png` | Optional running-cell crop; execution can instead be read from `[*]` or the Executing footer for the cell started in this session. |
+| `cell_complete.png` | A successfully completed cell indicator. |
+| `cell_error.png` | A failed-cell indicator, if shown. |
+| `cell_queued.png` | A queued-cell indicator, if shown. |
+
+Buttons are located from their reference images. Supply the controls needed by
+your workflow using these names: `file_menu.png`, `save.png`,
+`saved.png`, `runtime_menu.png`, `interrupt.png`,
+`runtime_view_resources.png`, `disconnect.png`, `disconnect_message.png`, and
+`disconnect_yes.png`. The disconnect dialog heading must be visible before Yes
+is clicked. Disconnection then requires two observations of Connect/Reconnect;
+Reconnect is never clicked to confirm deletion. `runtime_connected.png` remains
+an optional alternative to `connected.png`. OCR can also read the fixed RAM/Disk
+labels, without matching their changing numeric values. When an existing session
+stays at Connecting, two fresh copies of the tagged status output can establish
+activity if their text changes. Unchanged saved output does not establish a
+working connection. Missing or ambiguous matches stop the task and keep
+screenshots for review; the application does not invent button positions.
+
+Set `ocr_templates_dir` in `[profile.platforms.colab]` to use another directory;
+relative paths are resolved against `profile.toml`. Optional
+`ocr_image_threshold` defaults to `0.94`, and `ocr_image_scales` defaults to
+`[1.0]`. For different screenshot scales, supply explicit scales such as
+`[0.9, 1.0, 1.1]`. Broad scaling or low thresholds make similar buttons harder to
+distinguish. OCR currently uses English UI text. It navigates through the visible
+Find interface and small scroll movements, re-reading screenshots after each
+movement. It does not read hidden notebook HTML or accessibility properties.
+
+Cells are identified by their first nonblank source line:
+
+```python
+#config
+#training-1
+#training-2
+#training-5::status
+#cleanup
+```
+
+Use unique markers and allow leading blank lines. Human mode waits 30 seconds
+after opening the notebook before assessing it. After checking the connection
+and remaining runtime duration, human startup clicks the toolbar's Run all
+control using `run_all.png`. After the two-second pause used for every click,
+it waits another 30 seconds before startup finishes and the window can close.
+It does not scan individual
+cell states or individually run cells. The result reports `run_all_clicked=true`, without
+claiming that configuration or training completed.
+
+Colab queues all code cells in notebook order, including `#cleanup` if execution
+reaches it. Arrange the notebook for Run all. `training_numbers` and
+`notebook_reference` are no longer required or used to select startup cells.
+The `#config` marker is still used by keep-alive task 2, and shutdown locates
+`#cleanup`, runs it separately, and waits for fresh completion before deletion.
+
+When training status is needed, use one training source header containing
+`::status`, such as `#training-5::status`. Human mode finds that header, clicks
+its source to activate the cell, opens `cell_details.png`, and selects
+`cell_view_output.png`. In fullscreen it clears the previous clipboard selection,
+presses Ctrl+A and Ctrl+C, reads the copied text locally, and presses Escape to
+return. Escape is also sent if copying fails. The fullscreen output is not
+captured or read with OCR. Each successful sample is saved as
+`training-status-NNNN.txt` under the task's artifact directory.
+
+The connection check uses this flow when an existing session opens at Connecting,
+sampling again after at least two seconds. Two different nonempty copies count
+as live output activity; a normal connected indicator also remains valid. An
+explicit Connect/Reconnect control is not overridden by saved output. Startup
+preserves an existing session confirmed through output updates, reports
+`training_output_updating=true`, and does not click Run all again. If status
+cannot be copied, the check continues waiting for the normal connection indicator.
+An explicitly requested new connection waits for that indicator as usual.
+
+Human mode checks for a visible Sign in button or Google login page. It does not
+open the account menu or verify an email address, and needs no `account_menu.png`.
+
+Human keep-alive has exactly two actions: task `1` (File > Save), task `2`
+(scroll down/up, click inside the `#config` source to focus its cell, then finish),
+or `"random"` to choose between them. It does not open View resources during
+keep-alive, reconnect a disconnected runtime, insert, delete, edit, or execute
+cells. Startup opens Runtime > View resources to read remaining runtime duration,
+using `runtime_menu.png` followed by `runtime_view_resources.png`; it does not
+use the connection dropdown. A standalone keep-alive closes its owned browser when the task finishes;
+a session workflow keeps the browser for the next action and cleanup. The session
+workflow repeats these actions until its cutoff. Shutdown visually interrupts
+execution, verifies `#cleanup` completed, and only then requests disconnection
+and runtime deletion. Browser traces are unavailable for human workflows;
+numbered screenshots, local OCR word/coordinate JSON, and `actions.jsonl` provide the execution record instead.
+
+```bash
+python -m zepuppeteer run --workflow colab_human --profile acc-5 --dry-run
+python -m zepuppeteer run --workflow colab_human --profile acc-5 --no-install
+python -m zepuppeteer run --workflow colab_human_runtime_keep_alive --profile acc-5
+python -m zepuppeteer run --workflow colab_human_stop_runtime --profile acc-5
+python -m zepuppeteer run --workflow colab_human_session --profile acc-5 --stop-time 11:40
+python -m zepuppeteer schedule --schedule examples/colab_human_session_schedule.json --dry-run
+```
+
+## Google Colab driver task
+
+`colab_driver.start_runtime` starts notebook execution. Its implementation is
+`zepuppeteer/tasks/colab_driver/start_runtime.py`, with website navigation in
 `zepuppeteer/websites/colab.py` and a ready-to-use workflow at
-`config/workflows/colab.toml`.
+`config/workflows/colab_driver.toml`.
 
-For each selected profile it opens a notebook in a new tab, waits for the editor
-and title, verifies the Google account and configured notebook name, and checks
+For each selected profile it opens a notebook in Camoufox's existing startup
+window, waits for the editor and title, verifies the Google account and configured notebook name, and checks
 that the notebook is connected to a runtime. With `auto_connect = true`, a
 disconnected notebook uses Additional connection options → Connect to a hosted
 runtime and waits up to 600 seconds (10 minutes) for connected indicators. If a
@@ -937,8 +1298,8 @@ as proof that the main job started. Existing running or queued cells cause
 `NeedsAttention` before clicking, so a previous job is not restarted accidentally.
 `job_start_timeout_seconds` controls this wait and defaults to 300 seconds.
 
-The task then closes its tab; the runner closes the profile when its workflow
-finishes. It confirms job startup, not completion, and does not maintain a browser
+The Colab steps reuse the same window; the runner closes the profile when its
+workflow finishes. It confirms job startup, not completion, and does not maintain a browser
 connection or guarantee the job continues after closure. The included Colab
 workflow allows 1,200 seconds per attempt to accommodate navigation, verification,
 runtime startup, and earlier cells reaching the final job. Increase the workflow
@@ -949,9 +1310,9 @@ automatically choose Leave/Yes when the browser asks to leave a notebook with
 unfinished work.
 
 ```bash
-python -m zepuppeteer run --workflow colab --dry-run
-python -m zepuppeteer run --workflow colab --profile acc-5
-python -m zepuppeteer run --workflow colab --profile acc-5 --headless
+python -m zepuppeteer run --workflow colab_driver --dry-run
+python -m zepuppeteer run --workflow colab_driver --profile acc-5
+python -m zepuppeteer run --workflow colab_driver --profile acc-5
 ```
 
 The current task reads its URL, account, and expected notebook name from this
@@ -967,9 +1328,9 @@ auto_connect = true
 job_start_timeout_seconds = 300
 ```
 
-`use_vpn` defaults to `false`. When `true`, Brave is launched through the profile's
+`use_vpn` defaults to `false`. When `true`, Camoufox is launched through the profile's
 configured VPN before any notebook navigation, and the tunnel stays active until
-Brave closes. Colab checks that same live tunnel before opening the notebook.
+Camoufox closes. Colab checks that same live tunnel before opening the notebook.
 Missing tools, invalid settings, or failed connectivity raise `NeedsAttention`;
 the browser is never retried through a direct connection. Configure the VPN as
 described below.
@@ -986,7 +1347,7 @@ A sign-in/consent redirect, access restriction, blocking dialog, wrong/unverifie
 Google account, mismatched notebook name, unavailable connection menu, or runtime
 that remains disconnected/unverified after the connection wait raises
 `NeedsAttention`. The runner sends a Telegram alert when configured;
-open the profile manually, resolve the prerequisite, close Brave, and retry.
+open the profile with `openProfile PROFILE --browser camoufox`, resolve the prerequisite, close Camoufox, and retry.
 Login is not automated. Editor readiness is based on structural roles and the
 notebook title. Login and runtime checks use English UI labels; website UI
 changes or a different language may require updating the selectors. The login
@@ -1005,21 +1366,23 @@ last code cell started executing; it does not verify the job's eventual result.
 
 ### Keeping an existing Colab runtime active
 
-`colab.runtime_keep_alive` opens the same configured notebook and verifies its
+`colab_driver.runtime_keep_alive` opens the same configured notebook and verifies its
 VPN, Google account, notebook name, and existing runtime connection. By default,
-it performs one of the five actions in `keepAlive`, then closes its tab. It does not
-connect a disconnected runtime or click Run all, even when `auto_connect = true`.
+it performs one of the five actions in `keepAlive`, keeping the page for later
+workflow steps. It does not connect a disconnected runtime or click Run all,
+even when `auto_connect = true`.
 If the toolbar is stuck at Connecting, connected indicators or changing live
 output can verify that the existing runtime is active; unchanged saved output
 does not count. An unverified or disconnected runtime returns a failure requiring
 attention, with its tab retained for runner evidence.
 
 ```bash
-python -m zepuppeteer run --workflow colab_runtime_keep_alive --profile acc-5
+python -m zepuppeteer run --workflow colab_driver_runtime_keep_alive --profile acc-5
 ```
 
-The workflow at `config/workflows/colab_runtime_keep_alive.toml` chooses one action
-at random by default. Set `task_number` in its step parameters to select one:
+The workflow at `config/workflows/colab_driver_runtime_keep_alive.toml` chooses one action
+at random by default. Set `task_number` in its step parameters to select one,
+or set it to `"random"` to choose a fresh random action each time:
 
 ```toml
 [steps.params]
@@ -1033,74 +1396,117 @@ task_number = 1
 | `3` | Insert a code cell, then delete that new cell. |
 | `4` | Insert a cell, type a status message, delete the cell without executing it, and save. |
 | `5` | Update the first code cell below its `# Status update` marker with a timestamped status comment, then save. |
+| `"random"` | Choose one of actions 1–5 independently for each action. |
 
 The result reports `kept_alive`, `runtime_status`, and the performed `task_number`.
-For independent repeated invocations, add `colab.runtime_keep_alive` to a schedule.
+For independent repeated invocations, add `colab_driver.runtime_keep_alive` to a schedule.
 For a fixed window within an ordered workflow, set these step parameters:
 
 ```toml
 [steps.params]
 duration_minutes = 120
-every_minutes = 15
-task_number = 1
+every_minutes = [13, 20]
+task_number = "random"
 ```
 
 Timed mode keeps the notebook tab open, checks its connection before each action,
-and performs an action immediately and then every 15 minutes for two hours.
+and performs an action immediately, then at randomized intervals for two hours.
+`every_minutes` is a two-number range `[minimum, maximum]`; each interval is
+sampled uniformly from that range. The example above chooses intervals from 13
+to 20 minutes. Equal bounds such as `[15, 15]` give a fixed interval. Bounds must
+be finite, nonnegative, and ordered. Fractional minutes are accepted, with no
+fixed upper cap. A zero interval allows the next action to start as soon as the
+previous action finishes; actions run sequentially.
 The window starts when this step begins; action time counts toward the window
 and does not shift the next interval. The final wait ends at the window deadline;
-an action already in progress finishes before the step returns. Both timing
-values must be finite positive numbers. `every_minutes` defaults to 15 and
-requires `duration_minutes`. Without `task_number`, each action is chosen at
-random. Timed results also report `actions_performed` and `duration_minutes`.
+an action already in progress finishes before the step returns. `duration_minutes`
+must be a finite positive number. `every_minutes` defaults to `[15, 15]` and
+requires `duration_minutes`. Set `task_number` to an integer from 1 to 5 for a
+fixed action, or `"random"` for a fresh random choice each time. Omitting it also
+chooses random actions. Timed results also report
+`actions_performed` and `duration_minutes`.
 Set the step's `timeout_seconds` above the window length; the default 120-second
 step timeout is too short for a two-hour window.
 
 ### Scheduling start, keep alive, then stop
 
-Use the workflow at `config/workflows/colab_session.toml` to run
-`colab.start_runtime`, keep the notebook active for two hours with a Save action
-every 15 minutes, then run `colab.stop_runtime`. Startup time is outside the
-two-hour window. The final step interrupts execution, completes `#cleanup`,
-and confirms runtime deletion. Change the duration, interval, or action in the
-workflow's keep-alive step parameters.
+`config/workflows/colab_driver_session.toml` starts the notebook, keeps it active within
+its declared schedule window, then runs `colab_driver.stop_runtime`. The stop task
+interrupts execution, runs `#cleanup`, and confirms runtime deletion. Startup and
+reboot downtime count toward the same clock cutoff; there is no duration timer
+to reset.
 
-Schedule this workflow as **one entry** inside your scheme's `tasks` object:
+Add one entry to your scheme's `tasks` object:
 
 ```json
 {
-    "two_hour_colab": {
-        "workflow": "colab_session",
+    "colab_driver_session": {
+        "workflow": "colab_driver_session",
         "type": "daily",
-        "at": "09:00"
+        "start_time": "10:40",
+        "stop_time": "11:40",
+        "params": {
+            "keep_alive_every_minutes": [8, 15],
+            "task_number": "random"
+        }
     }
 }
 ```
 
-Replace the scheme's independent `colab.start_runtime` entry with this entry,
-keeping your preferred start time and existing profile assignments. The scheme's
-timezone applies to `at`; the two-hour window uses elapsed time. A complete
-example assigning `acc-5` is in `examples/colab_session_schedule.json`.
-Workflow timing and parameters belong in the TOML, so omit direct-task fields
-such as `timeout_seconds` and `params` from this JSON entry.
+For a weekly window, supply both days as well:
 
-```bash
-python -m zepuppeteer schedule --schedule examples/colab_session_schedule.json --dry-run
-python -m zepuppeteer run --workflow colab_session --profile acc-5 --no-trace
+```json
+{
+    "colab_driver_session": {
+        "workflow": "colab_driver_session",
+        "type": "weekly",
+        "start_day": "monday",
+        "start_time": "10:40",
+        "stop_day": "friday",
+        "stop_time": "11:40",
+        "params": {
+            "keep_alive_every_minutes": [8, 15],
+            "task_number": "random"
+        }
+    }
+}
 ```
 
-Keep the scheduler running for the whole session. It runs jobs sequentially, so
-other scheduled jobs wait for this workflow to finish. A failed step stops later
-steps. After scheduler shutdown, restarting the scheduler skips completed steps
-and restarts the interrupted step; a partially completed keep-alive window starts
-its full duration again. Manual `run` commands start a new workflow each time.
-The workflow keeps one profile
-browser and its VPN open throughout the session. `--no-trace` avoids recording
-the whole two-hour browser session; failure screenshots are still collected.
+Both clocks use the scheme's timezone, which defaults to the top-level timezone.
+Start and stop fields are required for every daily or weekly workflow reference;
+legacy `at`/`days` remain supported for independently scheduled direct tasks.
+`keep_alive_every_minutes` defaults to `[15, 15]`. Each interval is sampled again
+from the range, and the first action is immediate. `task_number` defaults to
+`"random"` and accepts integer actions 1–5; action 5 requires a `# Status update`
+marker in the first code cell. The old duration and tolerance workflow parameters
+are no longer accepted.
+
+A complete example is `examples/colab_driver_session_schedule.json`. Your local schedule
+can be previewed without opening a browser:
+
+```bash
+python -m zepuppeteer schedule --schedule schedules/pearl_worker.json --dry-run
+python -m zepuppeteer schedule --schedule schedules/pearl_worker.json
+```
+
+Manual runs can set an explicit cutoff with `--stop-time` (HH:MM in UTC, or an
+ISO timestamp with timezone offset):
+
+```bash
+python -m zepuppeteer run --workflow colab_driver_session --profile acc-5 --stop-time 11:40 --no-trace
+```
+
+Jobs run sequentially. Recovery resumes unfinished workflows from their saved
+steps, including overdue workflows. A missed stop time triggers a Telegram notice
+that the workflow could not finalize properly before its cutoff; remaining tasks
+continue. An interrupted keep-alive step keeps its original cutoff. If that
+cutoff is already past, it finishes immediately and the shutdown step follows.
+Cleanup can take additional time after the cutoff; notebook workload stops then,
+while the stop task performs interruption, cleanup, and runtime deletion.
 
 ### Stopping a Colab runtime
 
-`colab.stop_runtime` verifies the configured notebook, Google account, and VPN,
+`colab_driver.stop_runtime` verifies the configured notebook, Google account, and VPN,
 then performs these steps in order:
 
 1. Select Runtime → Interrupt execution when cells are running or queued, and
@@ -1134,10 +1540,10 @@ save any needed results in your cleanup code. See the
 [Colab runtime documentation](https://research.google.com/colaboratory/faq.html?hl=en).
 
 ```bash
-python -m zepuppeteer run --workflow colab_stop_runtime --profile acc-5
+python -m zepuppeteer run --workflow colab_driver_stop_runtime --profile acc-5
 ```
 
-The workflow at `config/workflows/colab_stop_runtime.toml` allows 900 seconds for
+The workflow at `config/workflows/colab_driver_stop_runtime.toml` allows 900 seconds for
 the complete task. Set these optional step parameters to adjust individual waits:
 
 | Parameter | Default | Waits for |
@@ -1177,7 +1583,7 @@ must match the page title exactly, excluding an optional ` | Kaggle` or
 ```bash
 python -m zepuppeteer run --workflow kaggle --profile acc-5 --dry-run
 python -m zepuppeteer run --workflow kaggle --profile acc-5
-python -m zepuppeteer run --workflow kaggle --profile acc-5 --headless
+python -m zepuppeteer run --workflow kaggle --profile acc-5
 ```
 
 The task reads those three values from `[profile.platforms.kaggle]`; it skips
@@ -1213,7 +1619,7 @@ use_vpn = true
 `use_vpn = true` under `[profile.platforms.colab]` or another platform also
 enables VPN routing when that platform runs in a workflow. Manual `openProfile`
 and `createProfile` launches enable routing when any platform requires it.
-The setting applies to the entire Brave session and all its tabs, not only the
+The setting applies to the entire browser session and all its tabs, not only the
 platform's notebook tab. Set up the VPN credentials under `[profile.vpn]` as below.
 
 All Colab tasks (`start_runtime`, `runtime_keep_alive`, and `stop_runtime`) verify
@@ -1224,7 +1630,7 @@ probe through that browser's tunnel, so it also works with V2Ray without ICMP.
 
 VPN-enabled browsers run as your normal user inside their own Linux network
 namespace. The launcher verifies the browser is in the intended kernel network
-namespace before starting Brave. WireGuard is the only external interface in
+namespace before starting the browser. WireGuard is the only external interface in
 its namespace; IPv4 and IPv6 destinations outside its configured routes are
 unreachable. DNS uses the WireGuard configuration's numeric DNS servers, with a
 public resolver fallback when none is specified. V2Ray uses a private bridge to Xray from a namespace
@@ -1238,7 +1644,9 @@ instances using the same user-data root must be closed first, including other
 native profiles sharing that root, so Chromium cannot hand the window to a
 browser running outside the VPN. Linux, `ip`, `setpriv` (util-linux), and sudo
 permission to create network namespaces are required for browser VPN routing.
-Brave keeps its Chromium sandbox and is never run as root.
+Camoufox receives Firefox SOCKS proxy and remote-DNS settings for V2Ray;
+Chromium-only proxy flags are excluded from its launch. WebRTC is disabled for
+VPN-enabled Camoufox sessions. Browsers run as a normal desktop user.
 
 `vpnCheck` accepts a profile directory name and tests an HTTPS request through
 that profile's VPN without opening Brave. This standalone diagnostic creates its
@@ -1400,13 +1808,14 @@ when there is no work; this is a successful, skipped result. The decorator adds
 `needs_attention: true` for `NeedsAttention` and `false` for other exceptions so
 the runner preserves attention notification behavior. An explicit failure
 dictionary defaults to requiring attention; set `needs_attention: false` for an
-ordinary failure. Returned failure dictionaries are final, and scheduled
-execution never retries any error until the scheduler is restarted.
+ordinary failure. A task that detects sign-out can raise `SignInRequired` or
+return a failed result with `sign_in_required: true`. The runner persists the
+profile pause before it delivers Telegram notifications.
 
 When a workflow task reports `NeedsAttention`, the runner sends a Telegram alert
 with the profile ID (and Brave display name when configured), platform, and
 description. The platform is the first component of the task name, such as
-`colab` for `colab.start_runtime`. Successful tasks and ordinary failures do not
+`colab` for `colab_driver.start_runtime`. Successful tasks and ordinary failures do not
 send attention alerts.
 
 Configure the bot in `.env` at the repository root:
@@ -1469,8 +1878,6 @@ profiles; inspect step details for individual skipped tasks.
 ```bash
 python -m zepuppeteer history --limit 10
 python -m zepuppeteer history --run-id RUN_ID
-python -m zepuppeteer history --state-db /path/to/runs.sqlite
-python -m zepuppeteer run --workflow demo --state-db ./data/demo.sqlite --artifacts-dir ./artifacts
 ```
 
 History opens an existing database read-only. An absent database returns an empty
@@ -1504,7 +1911,7 @@ python -m zepuppeteer --profiles-dir ./profiles
 python -m zepuppeteer --profiles-dir ./profiles --dry-run
 
 # Run the original local interaction example on every enabled profile.
-python -m zepuppeteer --profiles-dir ./profiles --task ./examples/demo_task.py --headless
+python -m zepuppeteer --profiles-dir ./profiles --task ./examples/demo_task.py
 ```
 
 Legacy tasks define `async def run(context, profile)` in a Python file. `context`
@@ -1512,18 +1919,27 @@ is a Playwright persistent `BrowserContext`. They return the same `success`/`err
 dictionary; use `@task_result` to convert exceptions into failure dictionaries.
 The runner owns browser lifecycle,
 closes it after the task, and stops at the first failure. Legacy execution does
-not use workflow history, retries, or failure artifacts. Headless legacy mode
-requires a task, except for a dry run. Existing imports of `Profile` and
+not use workflow history, retries, or failure artifacts. Existing imports of `Profile` and
 `discover_profiles` from `zepuppeteer.brave`, and `run_profiles` from
 `zepuppeteer.cli`, remain supported.
 
-Browser setup continues to make `navigator.webdriver` return `undefined` in new
-documents, tabs, frames, and popups. Existing documents are updated before tasks
-run, but scripts that ran in restored tabs before setup cannot be changed
-retroactively. This does not provide antidetect guarantees. Brave is a custom
-Playwright executable, so compatibility can vary with browser updates.
+Legacy tasks now receive a Camoufox-backed Playwright `BrowserContext`. The
+launcher uses Camoufox's generated Firefox options and does not install the old
+Chromium `navigator.webdriver` JavaScript override. For direct Python use, discover
+profiles with `discover_profiles(path, browser="camoufox")` and pass an installed
+Camoufox executable to `run_profiles`. Existing task APIs remain the same.
+
+Camoufox isolates ordinary JavaScript evaluation from page-defined globals. The
+launcher enables its main-world API; use `page.evaluate("mw:...")` when reading
+page-owned models. The Colab adapter reads Monaco and CodeMirror through that
+API using JSON cell identities because main-world calls cannot accept element
+handles. DOM locators and execution-state observers keep using Playwright's
+isolated context. See [Camoufox's main-world documentation](https://camoufox.com/python/main-world-eval/).
 
 ## Profile transfer and password utilities
+
+The import/export scripts below transfer Brave data for manual browser sessions. They
+do not convert Chromium sessions into Camoufox profiles.
 
 The existing scripts remain available:
 
@@ -1569,12 +1985,12 @@ SQLite history, and dry-run side effects. Installer tests mock APT commands.
 Transfer tests verify copying, replacement, rollback, metadata preservation, and
 running-browser checks.
 
-When Brave and Playwright are installed, integration tests also run the demo
+When Camoufox and Playwright are installed, driver integration tests run local
 workflow on two disposable profiles, check real failure screenshots/traces, and
 verify `navigator.webdriver` across pages, frames, popups, reloads, and navigation.
 They use temporary browser data and local/intercepted pages; they never use the
 repository's account sessions. These tests need an environment that permits
-launching sandboxed Brave; they are skipped if Brave or Playwright is absent.
+launching visible Camoufox; they are skipped if Camoufox, Playwright, or a display is absent.
 Colab tests cover URL/configuration validation, profile overrides, saved artifacts,
 delayed/localized editors, sign-in redirects, permission dialogs, HTTP failures,
 and incomplete editor shells. Automated Colab browser tests intercept requests
@@ -1584,6 +2000,7 @@ Useful references: [Playwright Python](https://playwright.dev/python/docs/librar
 [persistent browser contexts](https://playwright.dev/python/docs/api/class-browsertype#browser-type-launch-persistent-context),
 [locators](https://playwright.dev/python/docs/locators),
 [tracing](https://playwright.dev/python/docs/api/class-tracing), and
+[Camoufox Python usage](https://camoufox.com/python/usage/), and
 [Brave Linux installation](https://brave.com/linux/).
 
 ## Command reference
@@ -1596,12 +2013,53 @@ with `uv run`.
 | Command | One-line explanation |
 | --- | --- |
 | `sudo apt-get update` | Refresh Ubuntu/Debian's native package index before installation. |
+| `sudo apt-get install --only-upgrade brave-browser` | Upgrade an already-installed stable Brave package on Ubuntu/Debian. |
 | `sudo apt-get install -y curl ca-certificates wireguard-tools iproute2 util-linux procps` | Install HTTPS and WireGuard connectivity-check dependencies on Ubuntu/Debian. |
 | `sudo ip netns list` | Check sudo access to the network namespace command before retrying WireGuard connectivity checks. |
 | `python3 -m venv .venv` | Create a local Python virtual environment. |
 | `source .venv/bin/activate` | Activate the virtual environment in the current shell. |
+| `python -m pip install -r requirements.txt` | Install the project's Python dependencies, including Camoufox and Playwright. |
 | `python -m pip install -e .` | Install the project and its dependencies in editable mode. |
+| `python -m zepuppeteer install` (or `uv run zepuppeteer install`) | Create or update the app database in place and print its location. |
+| `uv sync --locked --extra human` | Install locked dependencies including native desktop controls for human workflows. |
+| `python -m pip install -e '.[human]'` | Install the project with screenshot and OS input support. |
 | `uv sync --locked` | Set up the project environment using the pinned dependencies in `uv.lock`. |
+| `uv sync --locked --link-mode copy` | Install locked dependencies as local files so clearing a temporary package cache cannot break them. |
+| `uv sync --locked --extra human --reinstall --link-mode copy` | Repair the environment with local copies of all locked dependencies, including the existing human extra. |
+| `python -m camoufox fetch` | Download the Camoufox browser and fingerprint assets for the installed Python package. |
+| `.venv/bin/python -m camoufox fetch` | Fetch Camoufox using this repository's environment without activating it. |
+| `python -m camoufox version` | Inspect the Camoufox package and installed browser versions. |
+| `python -m camoufox --help` | Show Camoufox's browser management commands. |
+| `python -m zepuppeteer createProfile PROFILE --browser camoufox` | Create or reopen the driver's separate Firefox profile for manual login. |
+| `.venv/bin/python -m zepuppeteer createProfile PROFILE --browser camoufox` | Set up a driver's login using the repository's installed dependencies directly. |
+| `python -m zepuppeteer openProfile PROFILE --browser camoufox` | Open normal Camoufox without a driver, using the saved fingerprint, login data, and VPN. |
+| `.venv/bin/python -m zepuppeteer openProfile PROFILE --browser camoufox` | Open the saved Camoufox profile using this repository's Python environment directly. |
+| `python -m zepuppeteer profiles --browser camoufox` | List driver profile paths without requiring Brave or launching a browser. |
+| `.venv/bin/python -m zepuppeteer removeProfile PROFILE --browser camoufox` | Remove the closed account's Camoufox browser data, sessions, and saved fingerprint. |
+| `.venv/bin/python -m zepuppeteer removeProfile PROFILE --browser camoufox --dry-run` | Preview the Camoufox directory to remove without changing files. |
+| `python -m zepuppeteer remove-profile PROFILE` | Remove Camoufox data using the alternate command name; Camoufox is the default browser for removal. |
+| `python -m zepuppeteer bot` | Keep Telegram queries and workflow control available without running a browser or scheduler. |
+| `python -m zepuppeteer bot --profiles-dir PATH --config-dir PATH` | Run the listener with the app database and specified profile and configuration directories. |
+| `mkdir -p ~/.config/systemd/user` | Create the user service unit directory on Linux. |
+| `cp examples/zepuppeteer-bot.service ~/.config/systemd/user/zepuppeteer-bot.service` | Install the edited Telegram listener user service template. |
+| `systemctl --user daemon-reload` | Reload user service definitions after editing the unit. |
+| `systemctl --user enable --now zepuppeteer-bot.service` | Start the listener and enable it whenever the user service manager starts. |
+| `systemctl --user status zepuppeteer-bot.service` | Inspect the listener service's status. |
+| `sudo loginctl enable-linger "$USER"` | Keep this account's user service manager running after logout. |
+| `journalctl --user -u zepuppeteer-bot.service -f` | Follow the listener service's logs. |
+| `systemctl --user disable --now zepuppeteer-bot.service` | Stop the listener and disable automatic startup. |
+| `.venv/bin/python scripts/install_scheduler_service.py --schedule SCHEDULE.json` | Preview the boot service for a schedule without installing it. |
+| `sudo .venv/bin/python scripts/install_scheduler_service.py --schedule SCHEDULE.json --user "$USER" --install` | Initialize the app database and install, enable, and start the scheduler system service. |
+| `.venv/bin/python scripts/install_scheduler_service.py --schedule SCHEDULE.json --user-service --install` | Initialize the app database, install the user service, enable lingering, and start the scheduler. |
+| `.venv/bin/python scripts/install_scheduler_service.py --schedule SCHEDULE.json --user-service --install --start-only` | Restore boot configuration and start the scheduler without restarting an active instance. |
+| `systemctl --user status zepuppeteer-scheduler.service` | Inspect the scheduler user service status. |
+| `systemctl status zepuppeteer-scheduler.service` | Inspect a system-wide scheduler service installation. |
+| `journalctl --user -u zepuppeteer-scheduler.service -f` | Follow the scheduler user service logs. |
+| `systemctl --user restart zepuppeteer-scheduler.service` | Restart the scheduler user service and reload its schedule. |
+| `systemctl --user disable --now zepuppeteer-scheduler.service` | Stop the user scheduler service and disable its startup. |
+| `journalctl -u zepuppeteer-scheduler.service -f` | Follow the scheduler service logs. |
+| `sudo systemctl restart zepuppeteer-scheduler.service` | Restart the service and reload its schedule JSON. |
+| `sudo systemctl disable --now zepuppeteer-scheduler.service` | Stop the scheduler service and disable automatic boot startup. |
 | `python -m zepuppeteer --help` | Show the available application commands. |
 | `python -m zepuppeteer COMMAND --help` | Show the arguments accepted by a particular application command. |
 | `python -m zepuppeteer profiles` | List enabled profiles and their browser paths as JSON. |
@@ -1610,36 +2068,50 @@ with `uv run`.
 | `python -m zepuppeteer createProfile PROFILE` | Initialize or reopen a Brave profile for manual login, preserving existing configuration. |
 | `python -m zepuppeteer create-profile PROFILE` | Run the same profile initialization command using its alternate name. |
 | `python -m zepuppeteer createProfile PROFILE --dry-run` | Preview profile initialization without creating files or opening Brave. |
-| `python -m zepuppeteer openProfile PROFILE` | Open an existing account in regular Brave for manual login. |
+| `python -m zepuppeteer openProfile PROFILE` | Open the account's existing Camoufox profile for manual login (the default browser). |
+| `.venv/bin/python -m zepuppeteer openProfile PROFILE` | Open an existing Camoufox profile with the project's dependencies, bypassing a separate Conda Python. |
 | `python -m zepuppeteer open-profile PROFILE` | Run the manual browser launcher using its alternate name. |
-| `python -m zepuppeteer openProfile PROFILE --dry-run` | Print the account's resolved native Brave command without opening it. |
+| `python -m zepuppeteer openProfile PROFILE --dry-run` | Preview the account's existing Camoufox profile without opening it or changing files. |
+| `python -m zepuppeteer openProfile PROFILE --browser brave` | Open the account's separate Brave profile for a manual login session. |
+| `python -m zepuppeteer openProfile PROFILE --browser brave --dry-run` | Print the account's resolved native Brave command without opening it. |
 | `python -m zepuppeteer run --workflow WORKFLOW` | Run a named workflow or workflow TOML file across selected profiles. |
-| `python -m zepuppeteer run --workflow WORKFLOW --dry-run` | Validate and print the workflow plan without opening Brave or writing execution history. |
-| `python -m zepuppeteer run --workflow WORKFLOW --headless` | Execute the workflow without visible browser windows. |
+| `python -m zepuppeteer run --workflow WORKFLOW --dry-run` | Validate and print the workflow plan without opening a browser or writing execution history. |
+| `python -m zepuppeteer run --workflow WORKFLOW` | Execute the workflow in visible browser windows. |
 | `python -m zepuppeteer run --workflow demo --group demo` | Run the local demo workflow on the configured demo profile group. |
-| `python -m zepuppeteer run --workflow colab --profile PROFILE` | Run the configured Google Colab notebook workflow for one profile. |
-| `python -m zepuppeteer run --workflow colab_runtime_keep_alive --profile PROFILE` | Perform one keep-alive action on the profile's existing Colab runtime. |
-| `python -m zepuppeteer run --workflow colab_stop_runtime --profile PROFILE` | Interrupt execution, run the `#cleanup` cell to completion, then delete the Colab runtime. |
-| `python -m zepuppeteer run --workflow colab_session --profile PROFILE --no-trace` | Start Colab, keep it active for two hours with an action every 15 minutes, then stop it. |
-| `python -m zepuppeteer schedule --schedule examples/colab_session_schedule.json --dry-run` | Preview the example daily two-hour Colab session schedule without opening a browser. |
+| `python -m zepuppeteer run --workflow colab_driver --profile PROFILE` | Run the configured Google Colab notebook workflow for one profile. |
+| `python -m zepuppeteer run --workflow colab_driver_runtime_keep_alive --profile PROFILE` | Perform one keep-alive action on the profile's existing Colab runtime. |
+| `python -m zepuppeteer run --workflow colab_driver_stop_runtime --profile PROFILE` | Interrupt execution, run the `#cleanup` cell to completion, then delete the Colab runtime. |
+| `python -m zepuppeteer run --workflow colab_driver_session --profile PROFILE --stop-time HH:MM --no-trace` | Start Colab, keep it active until the UTC cutoff, then shut down its runtime. |
+| `python -m zepuppeteer schedule --schedule examples/colab_driver_session_schedule.json --dry-run` | Preview the example Colab start/stop window without opening a browser. |
+| `python -m zepuppeteer run --workflow colab_human --profile PROFILE --dry-run` | Preview the screenshot-based Camoufox startup without using the desktop. |
+| `python -m zepuppeteer run --workflow colab_human --profile PROFILE --no-install` | Open normal Camoufox, verify the runtime, and click Run all using its image crop. |
+| `python -m zepuppeteer run --workflow colab_human_runtime_keep_alive --profile PROFILE` | Save or scroll and focus a cell using screenshots and native mouse/keyboard input. |
+| `python -m zepuppeteer run --workflow colab_human_stop_runtime --profile PROFILE` | Visually interrupt training, verify #cleanup completion, and disconnect the runtime. |
+| `python -m zepuppeteer run --workflow colab_human_session --profile PROFILE --stop-time HH:MM` | Run the native desktop Colab session until its UTC cutoff, then clean up and stop. |
+| `python -m zepuppeteer schedule --schedule examples/colab_human_session_schedule.json --dry-run` | Preview the example human Colab schedule without opening a desktop session. |
 | `python -m zepuppeteer run --workflow kaggle --profile PROFILE` | Verify the configured Kaggle notebook's account, title, and running session. |
 | `mkdir -p schedules` | Create the local schedule directory ignored by Git. |
 | `cp examples/schedule.json schedules/schedule.json` | Copy the schedule template for editing with your profile IDs and timing. |
 | `python -m zepuppeteer schedule --dry-run` | Validate the JSON schedule and preview resolved tasks and due times without side effects. |
-| `python -m zepuppeteer schedule --headless --no-install` | Continuously execute due tasks using installed Brave without visible windows. |
+| `python -m zepuppeteer schedule --no-install` | Continuously execute due tasks using their installed browsers on your desktop. |
 | `python -m zepuppeteer schedule --schedule PATH` | Run the scheduler with a particular JSON configuration file. |
-| `python -m zepuppeteer schedule --once --headless --no-install` | Run currently due tasks once and exit, reporting failure if any task fails. |
+| `python -m zepuppeteer schedule --once --no-install` | Run currently due tasks once and exit, reporting failure if any task fails. |
 | `python -m zepuppeteer schedule --profile PROFILE --poll-seconds 60` | Schedule only the selected profile, checking for due work every minute. |
 | `python -m zepuppeteer vpnCheck PROFILE` | Check HTTPS connectivity through the profile's configured VPN without opening Brave. |
 | `python -m zepuppeteer vpnCheck PROFILE --timeout 20 --url https://1.1.1.1/cdn-cgi/trace` | Check VPN connectivity with an explicit timeout and HTTPS probe URL. |
 | `python -m zepuppeteer history` | Print recent workflow execution history as JSON. |
+| `python -m zepuppeteer resume-profile PROFILE` | Clear a profile's sign-in pause after manual login so future tasks can run. |
 | `python -m zepuppeteer history --limit 10` | Show at most ten recent workflow runs. |
 | `python -m zepuppeteer history --run-id RUN_ID` | Show profile and step results for a particular run. |
 | `python -m zepuppeteer history --state-db /path/to/runs.sqlite` | Read history from a specific SQLite database. |
 | `python -m zepuppeteer --profiles-dir ./profiles` | Open enabled profiles sequentially in legacy mode, advancing when each browser closes. |
-| `python -m zepuppeteer --profiles-dir ./profiles --dry-run` | Preview legacy profile discovery without opening or installing Brave. |
-| `python -m zepuppeteer --profiles-dir ./profiles --task ./examples/demo_task.py --headless` | Run the legacy single-file demo task on each enabled profile without visible windows. |
+| `python -m zepuppeteer --profiles-dir ./profiles --dry-run` | Preview Camoufox profile discovery without opening or installing a browser. |
+| `python -m zepuppeteer --profiles-dir ./profiles --task ./examples/demo_task.py` | Run the legacy single-file demo task on each enabled profile on your desktop. |
 | `python -m zepuppeteer --profiles-dir ./profiles --help` | Show the options supported by the legacy launcher. |
+| `sudo apt-get install tesseract-ocr` | Install the local OCR engine from Ubuntu/Debian packages. |
+| `python scripts/install_ocr.py` | Install official OCR packages under data/ocr without root. |
+| `python scripts/install_ocr.py --destination PATH` | Extract the rootless OCR installation to a chosen directory. |
+| `python scripts/install_ocr.py --help` | Show the rootless OCR installer options. |
 | `python scripts/password_enc.py` | Prompt for a password and string key, then print an encrypted token. |
 | `python scripts/password_dec.py` | Prompt for an encrypted token and its original key, then print the decrypted password. |
 | `python scripts/import_brave_profile.py "Work account" PROFILE` | Move a named native Brave profile into the repository's managed profile storage. |
@@ -1649,7 +2121,7 @@ with `uv run`.
 | `python -m unittest discover -s tests -v` | Run the unit tests and any browser integration tests whose prerequisites are available. |
 
 Common options can be combined with the commands that support them:
-V
+
 | Option | One-line explanation |
 | --- | --- |
 | `--profiles-dir PATH` | Select the profile root for discovery, workflows, scheduling, profile creation, manual opening, VPN checks, legacy launching, or transfers. |
@@ -1659,11 +2131,11 @@ V
 | `--profile PROFILE` | Filter `profiles`, `run`, or `schedule` by profile directory name; repeat to select multiple names. |
 | `--names` | Print only profile directory names for `profiles`, preserving the selected filters and order. |
 | `--tag TAG` | Require a profile tag for `profiles`, `run`, or `schedule`; repeat to require multiple tags. |
-| `--executable PATH` | Choose the Brave executable for workflows, scheduling, profile creation, manual opening, or legacy launching. |
-| `--no-install` | Fail if Brave is unavailable instead of installing it during workflows, scheduling, profile creation, or legacy launching. |
-| `--headless` | Hide browser windows for workflows, scheduling, or legacy tasks; actual legacy execution requires `--task`. |
+| `--executable PATH` | Select Camoufox for both workflow modes/legacy tasks, or the chosen browser for manual profile setup. |
+| `--browser camoufox`, `--browser brave` | Select profile storage (default: camoufox for `openProfile`, brave for `profiles` and `createProfile`). |
+| `--no-install` | Require an installed browser instead of fetching Camoufox or installing Brave. |
 | `--dry-run` | Preview workflows, scheduling, profile creation, manual opening, legacy launching, or transfers without performing their changes. |
-| `--state-db PATH` | Choose the SQLite database used by `run` and `schedule`, or read by `history`. |
+| `--state-db PATH` | Optional compatibility override for commands that already use a custom SQLite file. |
 | `--artifacts-dir PATH` | Choose the task-output and failure-evidence root for `run` or `schedule`. |
 | `--no-trace` | Disable Playwright trace recording for `run` or `schedule`. |
 | `--schedule PATH` | Select the scheduler JSON file (default `./schedules/schedule.json`). |

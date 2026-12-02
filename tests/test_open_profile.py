@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 from task_result_assertions import assert_task_failure
 
 from zepuppeteer.cli import main
+from zepuppeteer.models import TaskResult
 from zepuppeteer.tasks.openProfile import openProfile
 
 
@@ -122,12 +123,58 @@ class OpenProfileTests(unittest.IsolatedAsyncioTestCase):
 
 
 class OpenProfileCliTests(unittest.TestCase):
-    def test_both_command_names_dispatch_without_discovering_unrelated_profiles(self):
+    def test_both_command_names_default_to_camoufox_and_forward_options(self):
+        for command in ("openProfile", "open-profile"):
+            for browser_args in ([], ["--browser", "camoufox"]):
+                with self.subTest(command=command, browser_args=browser_args), \
+                        patch("zepuppeteer.tasks.camoufox_profile.camoufox_profile",
+                              AsyncMock(return_value=TaskResult())) as task, \
+                        patch(f"{MODULE}.openProfile", side_effect=AssertionError("Brave launch")), \
+                        patch("zepuppeteer.cli.discover_profiles", side_effect=AssertionError("No discovery needed")):
+                    main([command, "acc-5", "--profiles-dir", "/tmp/accounts", "--executable", "/camoufox",
+                          "--no-install", "--dry-run", *browser_args])
+                task.assert_awaited_once_with("acc-5", profiles_dir="/tmp/accounts", executable="/camoufox",
+                                             no_install=True, dry_run=True, create=False)
+
+    def test_default_preview_uses_existing_camoufox_data_without_changing_saved_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            account = root / "acc-5"
+            data = account / "camoufox"
+            data.mkdir(parents=True)
+            (account / "profile.toml").write_text(
+                'enabled=false\n[profile]\nbrave_browser_displayName="Uninstalled Brave profile"\n')
+            (data / "cookies.sqlite").write_bytes(b"saved Camoufox login")
+            (data / "fingerprint.json").write_text('{"saved":"identity"}')
+            before = {file: file.read_bytes() for file in account.rglob("*") if file.is_file()}
+            output = io.StringIO()
+            with patch("zepuppeteer.tasks.camoufox_profile.find_camoufox", return_value="/camoufox"), \
+                    patch("zepuppeteer.tasks.camoufox_profile.install_camoufox") as install, \
+                    patch("zepuppeteer.profiles._named_brave_profile", side_effect=AssertionError("Brave lookup")), \
+                    contextlib.redirect_stdout(output):
+                main(["openProfile", "acc-5", "--profiles-dir", str(root), "--dry-run"])
+            plan = json.loads(output.getvalue())
+            self.assertEqual(plan["browser"], "camoufox")
+            self.assertEqual(plan["user_data_dir"], str(data))
+            self.assertEqual({file: file.read_bytes() for file in account.rglob("*") if file.is_file()}, before)
+            self.assertFalse((account / "src").exists())
+            install.assert_not_called()
+
+    def test_default_camoufox_failure_is_reported(self):
+        with patch("zepuppeteer.tasks.camoufox_profile.camoufox_profile",
+                   AsyncMock(return_value=TaskResult(status="failed", error="Camoufox login failed"))), \
+                contextlib.redirect_stderr(io.StringIO()) as error:
+            with self.assertRaises(SystemExit) as exit_status:
+                main(["openProfile", "acc-5", "--dry-run"])
+        self.assertEqual(exit_status.exception.code, 1)
+        self.assertIn("Camoufox login failed", error.getvalue())
+
+    def test_both_command_names_dispatch_explicit_brave_without_discovering_unrelated_profiles(self):
         for command in ("openProfile", "open-profile"):
             with self.subTest(command=command), patch(f"{MODULE}.openProfile", new_callable=AsyncMock,
                                                      return_value={"success": True, "error": ""}) as task, \
                     patch("zepuppeteer.cli.discover_profiles", side_effect=AssertionError("No discovery needed")):
-                main([command, "acc-5", "--profiles-dir", "/tmp/accounts", "--executable", "/usr/bin/brave",
-                      "--dry-run"])
+                main([command, "acc-5", "--browser", "brave", "--profiles-dir", "/tmp/accounts",
+                      "--executable", "/usr/bin/brave", "--dry-run"])
                 task.assert_awaited_once_with("acc-5", profiles_dir="/tmp/accounts", executable="/usr/bin/brave",
                                              dry_run=True)

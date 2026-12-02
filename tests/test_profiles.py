@@ -9,11 +9,12 @@ from unittest.mock import AsyncMock, patch
 
 from zepuppeteer.cli import main
 from zepuppeteer.profiles import discover_profiles, select_profiles
-from zepuppeteer.state import read_history
+from zepuppeteer.state import StateStore, read_history
 
 
 class ProfileSelectionTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("zepuppeteer.camoufox_browser._options", side_effect=lambda **options: options))
         temporary = tempfile.TemporaryDirectory(prefix="zepuppeteer-profiles-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -37,6 +38,25 @@ class ProfileSelectionTests(unittest.TestCase):
         self.assertEqual(profile.user_data_dir, folder / "src")
         self.assertEqual(profile.profile_directory, "Profile 2")
 
+    def test_paused_driver_and_human_commands_notify_without_a_desktop_and_resume_explicitly(self):
+        self.account("one", '[profile]\nbrave_browser_displayName="Missing desktop profile"\n')
+        database = self.root / "runs.sqlite"
+        with StateStore(database) as state:
+            state.require_sign_in("original", "one", "colab_driver", "start", "colab_driver.start_runtime", "Signed out")
+        send = self.enterContext(patch("zepuppeteer.notifications._notify", AsyncMock(return_value=True)))
+        self.enterContext(patch("zepuppeteer.telegram_bot._telegram_credentials", return_value=("", "")))
+        setup = self.enterContext(patch("zepuppeteer.cli._browser_session", AsyncMock(side_effect=AssertionError("setup"))))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            for workflow in ("colab_driver", "colab_human"):
+                main(["run", "--workflow", workflow, "--profile", "one", "--profiles-dir", str(self.profiles),
+                      "--state-db", str(database), "--artifacts-dir", str(self.root / "artifacts")])
+            main(["resume-profile", "one", "--state-db", str(database)])
+        setup.assert_not_awaited()
+        self.assertEqual(send.await_count, 3)
+        self.assertEqual([row["status"] for row in read_history(database)], ["skipped", "skipped"])
+        with StateStore(database) as state:
+            self.assertIsNone(state.sign_in_reason("one"))
+
     def native_browser(self, names=None):
         home = self.root / "home"
         brave = home / ".config/BraveSoftware/Brave-Browser"
@@ -59,19 +79,19 @@ class ProfileSelectionTests(unittest.TestCase):
         self.assertEqual(profile.browser_display_name, "AI-acc5")
         self.assertEqual(profile.manifest_path, self.profiles / "acc-5/profile.toml")
 
-    def test_colab_dry_run_resolves_manifest_display_name_before_launch(self):
+    def test_colab_dry_run_uses_camoufox_beside_manifest(self):
         self.account("acc-5", '[profile]\nbrave_browser_displayName="AI-acc5"\n')
         home, brave = self.native_browser()
         output = io.StringIO()
         with patch("zepuppeteer.profiles.Path.home", return_value=home), \
-                patch("zepuppeteer.cli.find_brave", return_value="/brave"), \
+                patch("zepuppeteer.cli.find_camoufox", return_value="/brave"), \
                 contextlib.redirect_stdout(output):
-            main(["run", "--profiles-dir", str(self.profiles), "--workflow", "colab",
+            main(["run", "--profiles-dir", str(self.profiles), "--workflow", "colab_driver",
                   "--profile", "acc-5", "--dry-run"])
         profile, = json.loads(output.getvalue())["profiles"]
-        self.assertEqual(profile["user_data_dir"], str(brave))
-        self.assertEqual(profile["profile_directory"], "Profile 2")
-        self.assertEqual(profile["browser_display_name"], "AI-acc5")
+        self.assertEqual(profile["user_data_dir"], str(self.profiles / "acc-5/camoufox"))
+        self.assertIsNone(profile["profile_directory"])
+        self.assertIsNone(profile["browser_display_name"])
 
     def test_display_name_does_not_fall_back_when_missing_or_duplicated(self):
         self.account("acc-5", '[profile]\nbrave_browser_displayName="AI-acc5"\n', "Default")
@@ -180,8 +200,8 @@ class ProfileSelectionTests(unittest.TestCase):
         self.account("one", '[settings]\nprivate_value="do-not-print"\n')
         output = io.StringIO()
         state, artifacts = self.root / "state.sqlite", self.root / "artifacts"
-        with patch("zepuppeteer.cli.find_brave", return_value=None), \
-                patch("zepuppeteer.cli.install_brave") as installer, contextlib.redirect_stdout(output):
+        with patch("zepuppeteer.cli.find_camoufox", return_value=None), \
+                patch("zepuppeteer.cli.install_camoufox") as installer, contextlib.redirect_stdout(output):
             main(["run", "--profiles-dir", str(self.profiles), "--workflow", "demo", "--dry-run",
                   "--state-db", str(state), "--artifacts-dir", str(artifacts)])
         plan = json.loads(output.getvalue())
@@ -199,7 +219,7 @@ class ProfileSelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown run"):
             read_history(database, run_id="missing")
         output = io.StringIO()
-        with patch("zepuppeteer.cli.find_brave", side_effect=AssertionError("Should not discover Brave")), \
+        with patch("zepuppeteer.cli.find_camoufox", side_effect=AssertionError("Should not discover Brave")), \
                 contextlib.redirect_stdout(output):
             main(["profiles", "--profiles-dir", str(self.profiles)])
         self.assertEqual(json.loads(output.getvalue())[0]["name"], "one")
@@ -208,7 +228,7 @@ class ProfileSelectionTests(unittest.TestCase):
         self.account("one")
         browser = SimpleNamespace(close=AsyncMock(), add_init_script=AsyncMock(), pages=[],
                                   tracing=SimpleNamespace(start=AsyncMock(), stop=AsyncMock()))
-        playwright = SimpleNamespace(chromium=SimpleNamespace(
+        playwright = SimpleNamespace(firefox=SimpleNamespace(
             launch_persistent_context=AsyncMock(return_value=browser)))
         @contextlib.asynccontextmanager
         async def factory():
@@ -217,14 +237,15 @@ class ProfileSelectionTests(unittest.TestCase):
         module.async_playwright = factory
         database = self.root / "runs.sqlite"
         with patch.dict("sys.modules", {"playwright": ModuleType("playwright"), "playwright.async_api": module}), \
-                patch("zepuppeteer.cli.find_brave", return_value="/brave"), \
+                patch("zepuppeteer.cli.find_camoufox", return_value="/brave"), \
                 patch("zepuppeteer.cli.os.getuid", return_value=1000, create=True), \
+                patch.dict("os.environ", {"DISPLAY": ":1"}), \
                 patch("zepuppeteer.cli.resolve_tasks", return_value={
                     "demo.fill_form": AsyncMock(side_effect=RuntimeError("Website unavailable")),
                     "demo.verify_result": AsyncMock()}), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as failure:
-                main(["run", "--profiles-dir", str(self.profiles), "--workflow", "demo", "--headless",
+                main(["run", "--profiles-dir", str(self.profiles), "--workflow", "demo",
                       "--state-db", str(database), "--artifacts-dir", str(self.root / "artifacts")])
         self.assertEqual(failure.exception.code, 1)
         run, = read_history(database)
@@ -236,8 +257,8 @@ class ProfileSelectionTests(unittest.TestCase):
         workflow = self.root / "invalid.toml"
         workflow.write_text('[[steps]]\ntask="demo.fill_form"\nretries=1\n')
         database = self.root / "runs.sqlite"
-        with patch("zepuppeteer.cli.find_brave") as discovery, \
-                patch("zepuppeteer.cli.install_brave") as installer, \
+        with patch("zepuppeteer.cli.find_camoufox") as discovery, \
+                patch("zepuppeteer.cli.install_camoufox") as installer, \
                 contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as failure:
                 main(["run", "--profiles-dir", str(self.profiles), "--workflow", str(workflow),

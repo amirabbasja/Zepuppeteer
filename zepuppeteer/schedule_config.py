@@ -11,6 +11,7 @@ import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import json_text
+from .colab_names import fingerprint_workflow
 from .models import Profile, Workflow
 from .workflows import _duration, load_workflow, parse_workflow, workflow_path
 
@@ -18,7 +19,8 @@ from .workflows import _duration, load_workflow, parse_workflow, workflow_path
 _DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 _INTERVAL_UNITS = {"every_hours": 3600, "every_minutes": 60}
 _TOLERANCE_UNITS = {"tolerance_hours": 3600, "tolerance_minutes": 60}
-_TIMING = {"at", "days"} | _INTERVAL_UNITS.keys() | _TOLERANCE_UNITS.keys()
+_WINDOW = {"start_time", "stop_time", "start_day", "stop_day"}
+_TIMING = {"at", "days"} | _WINDOW | _INTERVAL_UNITS.keys() | _TOLERANCE_UNITS.keys()
 _STEP_OPTIONS = {"params", "timeout_seconds", "retries", "retry_safe", "retry_delay_seconds"}
 _TASK_OPTIONS = _TIMING | _STEP_OPTIONS | {"enabled", "type", "task", "workflow"}
 
@@ -41,6 +43,20 @@ class Recurrence:
     tolerance_hours: tuple[float, float] | None = None
     every_minutes: float | None = None
     tolerance_minutes: tuple[float, float] | None = None
+    stop_time: time | None = None
+    stop_day: int | None = None
+
+    def stop_for(self, occurrence: datetime) -> datetime | None:
+        if self.stop_time is None:
+            return None
+        local = occurrence.astimezone(self.zone)
+        offset = (self.stop_day - local.weekday()) % 7 if self.type == "weekly" else 0
+        day = local.date() + timedelta(days=offset)
+        candidate = datetime.combine(day, self.stop_time, self.zone).astimezone(timezone.utc)
+        if candidate <= occurrence:
+            day += timedelta(days=7 if self.type == "weekly" else 1)
+            candidate = datetime.combine(day, self.stop_time, self.zone).astimezone(timezone.utc)
+        return candidate
 
     def next_run(self, now: datetime, *, initial: bool = False) -> datetime:
         """Catch up today's first occurrence; subsequent occurrences are in the future."""
@@ -56,6 +72,14 @@ class Recurrence:
                     interval += random.uniform(*bounds) * (seconds / _INTERVAL_UNITS[unit])
             return now + _interval_delta(unit, interval)
         today = now.astimezone(self.zone).date()
+        if initial and self.stop_time is not None:
+            for offset in range(8):
+                day = today - timedelta(days=offset)
+                if self.type == "weekly" and day.weekday() not in self.days:
+                    continue
+                candidate = datetime.combine(day, self.at, self.zone).astimezone(timezone.utc)
+                if candidate <= now < self.stop_for(candidate):
+                    return candidate
         for offset in range(8):
             day = today + timedelta(days=offset)
             if self.type == "weekly" and day.weekday() not in self.days:
@@ -69,6 +93,11 @@ class Recurrence:
 
     def as_dict(self) -> dict:
         result = {"type": self.type, "timezone": self.zone.key}
+        if self.stop_time is not None:
+            result.update(start_time=self.at.strftime("%H:%M"), stop_time=self.stop_time.strftime("%H:%M"))
+            if self.type == "weekly":
+                result.update(start_day=_DAYS[self.days[0]], stop_day=_DAYS[self.stop_day])
+            return result
         if self.at is not None:
             result["at"] = self.at.strftime("%H:%M")
         if self.type == "weekly":
@@ -114,7 +143,7 @@ class ScheduledJob:
 
     @property
     def fingerprint(self) -> str:
-        definition = {"schedule": self.recurrence.as_dict(), "workflow": asdict(self.workflow)}
+        definition = {"schedule": self.recurrence.as_dict(), "workflow": fingerprint_workflow(self.workflow)}
         return hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()
 
 
@@ -194,39 +223,62 @@ def _definition(task_id: str, raw: dict, zone: ZoneInfo, config_dir: str | Path)
     kind = raw.get("type")
     if kind not in ("daily", "weekly", "interval"):
         raise ValueError(f"Task {task_id} type must be daily, weekly, or interval.")
-    timing = {"daily": {"at"}, "weekly": {"at", "days"},
+    timing = {"daily": {"at", "start_time", "stop_time"}, "weekly": {"at", "days"} | _WINDOW,
               "interval": _INTERVAL_UNITS.keys() | _TOLERANCE_UNITS.keys()}[kind]
     if incompatible := (set(raw) & _TIMING) - timing:
         raise ValueError(f"Task {task_id} has incompatible {kind} fields: {', '.join(sorted(incompatible))}")
-    at, days, interval = None, (), {}
+    at, days, interval, stop_clock, stop_day = None, (), {}, None, None
     if kind == "interval":
         interval = _interval_definition(raw)
     else:
-        value = raw.get("at")
+        windowed = "workflow" in raw or bool(set(raw) & _WINDOW)
+        if windowed:
+            required = {"start_time", "stop_time"} | ({"start_day", "stop_day"} if kind == "weekly" else set())
+            if missing := required - set(raw):
+                raise ValueError(f"Task {task_id} requires {', '.join(sorted(missing))} for a {kind} workflow window.")
+            if set(raw) & {"at", "days"}:
+                raise ValueError(f"Task {task_id}: use start_time/stop_time and start_day/stop_day instead of at/days.")
+            try:
+                if not isinstance(raw["stop_time"], str) or not re.fullmatch(r"\d{2}:\d{2}", raw["stop_time"]):
+                    raise ValueError
+                stop_clock = time.fromisoformat(raw["stop_time"])
+            except ValueError as error:
+                raise ValueError(f"Task {task_id} stop_time must be a valid 24-hour HH:MM clock time.") from error
+        value = raw.get("start_time") if windowed else raw.get("at")
         if not isinstance(value, str) or not re.fullmatch(r"\d{2}:\d{2}", value):
-            raise ValueError(f"Task {task_id} at must use 24-hour HH:MM format.")
+            raise ValueError(f"Task {task_id} {'start_time' if windowed else 'at'} must use 24-hour HH:MM format.")
         try:
             at = time.fromisoformat(value)
         except ValueError as error:
             raise ValueError(f"Task {task_id} has an invalid clock time: {value!r}") from error
         if kind == "weekly":
-            values = raw.get("days")
+            if windowed:
+                for field in ("start_day", "stop_day"):
+                    if not isinstance(raw[field], str) or raw[field].lower() not in _DAYS:
+                        raise ValueError(f"Task {task_id} {field} must be a weekday name.")
+                values = [raw["start_day"]]
+                stop_day = _DAYS.index(raw["stop_day"].lower())
+            else:
+                values = raw.get("days")
             if (not isinstance(values, list) or not values
                     or any(not isinstance(day, str) or day.lower() not in _DAYS for day in values)):
                 raise ValueError(f"Task {task_id} days must be a nonempty array of weekday names.")
             days = tuple(sorted({_DAYS.index(day.lower()) for day in values}))
     if "workflow" in raw:
-        if set(raw) & (_STEP_OPTIONS | {"task"}):
-            raise ValueError(f"Task {task_id}: put task parameters and retry options in the workflow TOML.")
+        if set(raw) & ((_STEP_OPTIONS - {"params"}) | {"task"}):
+            raise ValueError(f"Task {task_id}: put task and retry options in the workflow TOML.")
         value = raw["workflow"]
         if not isinstance(value, str) or not value:
             raise ValueError(f"Task {task_id} workflow must be a name or TOML path.")
-        workflow = load_workflow(workflow_path(value, config_dir))
+        params = _object(raw.get("params", {}), f"workflow params for {task_id}")
+        workflow = load_workflow(workflow_path(value, config_dir), params=params)
+        if any(step.wait_until_stop for step in workflow.steps) and stop_clock is None:
+            raise ValueError(f"Workflow {workflow.name} requires a daily or weekly start/stop window.")
     else:
         step = {key: raw[key] for key in _STEP_OPTIONS if key in raw}
         step.update(id=task_id, task=raw.get("task", task_id))
         workflow = parse_workflow({"name": f"schedule.{task_id}", "steps": [step]})
-    return Recurrence(kind, zone, at, days, **interval), workflow, enabled
+    return Recurrence(kind, zone, at, days, **interval, stop_time=stop_clock, stop_day=stop_day), workflow, enabled
 
 
 def _unique_keys(pairs):
@@ -293,6 +345,10 @@ def load_schedule(path: str | Path, profiles: list[Profile], config_dir: str | P
                     for key in units.keys() - replacements:
                         merged.pop(key, None)
             merged.update(override)
+            if "workflow" in merged and "params" in override:
+                base_params = _object(base.get("params", {}), f"workflow params for {task_id}")
+                override_params = _object(override["params"], f"workflow params override for {task_id}")
+                merged["params"] = {**base_params, **override_params}
             recurrence, workflow, task_enabled = _definition(task_id, merged, zone, config_dir)
             if enabled and profile.enabled and task_enabled:
                 jobs.append(ScheduledJob(str(path), profile, name, task_id, recurrence, workflow, telegram_updates))

@@ -122,7 +122,8 @@ class KaggleTaskTests(unittest.IsolatedAsyncioTestCase):
         for status in ("logged_out", "wrong_account", "unknown"):
             with self.subTest(status=status):
                 self.login.return_value = status
-                await assert_task_failure(self, run(self.ctx), status)
+                result = await assert_task_failure(self, run(self.ctx), status)
+                self.assertEqual(bool(result.get("sign_in_required")), status == "logged_out")
         self.runtime.assert_not_awaited()
         self.page.close.assert_not_awaited()
 

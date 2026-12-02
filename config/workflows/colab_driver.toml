@@ -1,8 +1,8 @@
-name = "colab"
+name = "colab_driver"
 on_profile_failure = "continue"
 
 [[steps]]
-task = "colab.start_runtime"
+task = "colab_driver.start_runtime"
 timeout_seconds = 1200
 retries = 0
 

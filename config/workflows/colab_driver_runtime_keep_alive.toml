@@ -1,0 +1,12 @@
+name = "colab_driver_runtime_keep_alive"
+on_profile_failure = "continue"
+
+[[steps]]
+task = "colab_driver.runtime_keep_alive"
+timeout_seconds = 300
+retries = 0
+
+# Omit task_number or set it to "random" to choose one of the five actions at random.
+# To select an action explicitly, add:
+# [steps.params]
+# task_number = 1

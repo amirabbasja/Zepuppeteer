@@ -1,4 +1,4 @@
-"""Real Brave regression coverage; skipped when Brave or Playwright is absent."""
+"""Real Camoufox regression coverage; skipped when Camoufox or Playwright is absent."""
 
 import importlib.util
 import json
@@ -6,27 +6,29 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+import os
 from unittest.mock import AsyncMock, patch
 import zipfile
 
-from zepuppeteer.brave import Profile, find_brave
+from zepuppeteer.models import Profile
+from zepuppeteer.camoufox_browser import find_camoufox
 from zepuppeteer.cli import run_profiles
-from zepuppeteer.models import Step, Workflow
+from zepuppeteer.models import Step, TaskResult, Workflow
 from zepuppeteer.profiles import discover_profiles
 from zepuppeteer.runner import run_workflow
 from zepuppeteer.state import StateStore, read_history
 from zepuppeteer.workflows import load_workflow, resolve_tasks
 
 
-BRAVE = find_brave()
+CAMOUFOX = find_camoufox()
 HAS_PLAYWRIGHT = importlib.util.find_spec("playwright") is not None
 
 
-@unittest.skipUnless(BRAVE and HAS_PLAYWRIGHT, "Requires installed Brave and Playwright")
+@unittest.skipUnless((os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and CAMOUFOX and HAS_PLAYWRIGHT, "Requires installed Camoufox, Playwright, and a desktop display")
 class WebdriverTests(unittest.IsolatedAsyncioTestCase):
-    async def test_colab_workflow_launches_the_profile_selected_by_display_name(self):
+    async def test_colab_workflow_uses_separate_camoufox_data_with_legacy_brave_settings(self):
         from playwright.async_api import async_playwright
-        from zepuppeteer.tasks.colab.start_runtime import run as start_runtime
+        from zepuppeteer.tasks.colab_driver.start_runtime import run as start_runtime
 
         with tempfile.TemporaryDirectory(prefix="zepuppeteer-named-profile-") as temporary:
             root = Path(temporary)
@@ -44,13 +46,12 @@ class WebdriverTests(unittest.IsolatedAsyncioTestCase):
                 'notebook_url="https://colab.research.google.com/drive/named-test"\n'
                 'notebook_name="Test notebook"\n')
             with patch("zepuppeteer.profiles.Path.home", return_value=root / "home"):
-                profiles = discover_profiles(root / "profiles")
+                profiles = discover_profiles(root / "profiles", browser="camoufox")
 
             async def check_and_open(ctx):
-                page = await ctx.browser.new_page()
-                await page.goto("brave://version")
-                self.assertEqual(await page.locator("#profile_path").inner_text(), str(brave / "Profile 7"))
-                await page.close()
+                self.assertEqual(ctx.profile.user_data_dir, account / "camoufox")
+                self.assertTrue((account / "camoufox/prefs.js").is_file())
+                self.assertFalse((brave / "Profile 7/prefs.js").exists())
 
                 async def respond(route):
                     await route.fulfill(content_type="text/html", body='''<!doctype html>
@@ -64,18 +65,18 @@ class WebdriverTests(unittest.IsolatedAsyncioTestCase):
                           Run all</button>''')
 
                 await ctx.browser.route("https://colab.research.google.com/**", respond)
-                with patch("zepuppeteer.tasks.colab.start_runtime.asyncio", SimpleNamespace(sleep=AsyncMock())), \
-                        patch("zepuppeteer.tasks.colab.start_runtime.getRemainingQuota", AsyncMock(return_value={
+                with patch("zepuppeteer.tasks.colab_driver.start_runtime.asyncio", SimpleNamespace(sleep=AsyncMock())), \
+                        patch("zepuppeteer.tasks.colab_driver.start_runtime.getRemainingQuota", AsyncMock(return_value={
                             "remaining_quota": 10, "time_remaining": 6000,
                         })):
                     return await start_runtime(ctx)
 
-            workflow = Workflow("named-colab", (Step("open", "colab.start_runtime"),))
+            workflow = Workflow("named-colab", (Step("open", "colab_driver.start_runtime"),))
             with StateStore(root / "runs.sqlite") as state:
                 async with async_playwright() as playwright:
                     summary = await run_workflow(
-                        playwright, profiles, BRAVE, workflow, {"colab.start_runtime": check_and_open},
-                        state, root / "artifacts", headless=True,
+                        playwright, profiles, CAMOUFOX, workflow, {"colab_driver.start_runtime": check_and_open},
+                        state, root / "artifacts",
                     )
             self.assertEqual((summary.status, summary.succeeded), ("success", 1))
 
@@ -86,12 +87,21 @@ class WebdriverTests(unittest.IsolatedAsyncioTestCase):
             root = Path(temporary)
             for name in ["one", "two"]:
                 (root / "profiles" / name / "src").mkdir(parents=True)
-            profiles = discover_profiles(root / "profiles")
-            workflow = load_workflow("config/workflows/demo.toml")
+            profiles = discover_profiles(root / "profiles", browser="camoufox")
+            from zepuppeteer.websites.demo import DemoSite
+            async def interact(ctx):
+                page = await ctx.browser.new_page()
+                site = DemoSite(page)
+                await site.open()
+                result = await site.submit_name(ctx.profile.name)
+                report = ctx.artifact_dir / "result.json"
+                report.write_text(json.dumps({"name": result}))
+                return TaskResult(outputs={"report_path": str(report)})
+            workflow = Workflow("local-demo", (Step("interact", "local.interact"),))
             with StateStore(root / "runs.sqlite") as state:
                 async with async_playwright() as playwright:
-                    summary = await run_workflow(playwright, profiles, BRAVE, workflow, resolve_tasks(workflow),
-                                                  state, root / "artifacts", headless=True)
+                    summary = await run_workflow(playwright, profiles, CAMOUFOX, workflow, {"local.interact": interact},
+                                                  state, root / "artifacts")
             self.assertEqual((summary.status, summary.succeeded), ("success", 2))
             details = read_history(root / "runs.sqlite", run_id=summary.run_id)
             self.assertTrue(all(step["status"] == "success" for step in details["steps"]))
@@ -112,8 +122,8 @@ class WebdriverTests(unittest.IsolatedAsyncioTestCase):
             workflow = Workflow("failure", (Step("fail", "fail"),))
             with StateStore(root / "runs.sqlite") as state:
                 async with async_playwright() as playwright:
-                    summary = await run_workflow(playwright, [Profile("one", root / "browser")], BRAVE,
-                                                  workflow, {"fail": fail}, state, root / "artifacts", headless=True)
+                    summary = await run_workflow(playwright, [Profile("one", root / "browser")], CAMOUFOX,
+                                                  workflow, {"fail": fail}, state, root / "artifacts")
             self.assertEqual(summary.failed, 1)
             details = read_history(root / "runs.sqlite", run_id=summary.run_id)
             directory = Path(details["steps"][0]["artifact_dir"])
@@ -126,7 +136,7 @@ class WebdriverTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(trace.testzip())
                 self.assertTrue(any(name.endswith(".trace") for name in trace.namelist()))
 
-    async def test_webdriver_is_undefined_in_pages_frames_and_popups(self):
+    async def test_webdriver_is_false_in_pages_frames_and_popups(self):
         from playwright.async_api import async_playwright
 
         async def task(context, profile):
@@ -135,11 +145,11 @@ class WebdriverTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(context.pages)
             for page in context.pages:
                 for frame in page.frames:
-                    self.assertTrue(await frame.evaluate("navigator.webdriver === undefined"))
+                    self.assertTrue(await frame.evaluate("navigator.webdriver === false"))
 
             async def respond(route):
                 html = """<!doctype html><script>
-                    window.webdriverWasUndefined = navigator.webdriver === undefined;
+                    window.webdriverWasFalse = navigator.webdriver === false;
                 </script>"""
                 if route.request.url.endswith("/main"):
                     html += '<iframe src="/frame"></iframe><a href="/popup" target="_blank">Open</a>'
@@ -147,32 +157,32 @@ class WebdriverTests(unittest.IsolatedAsyncioTestCase):
 
             await context.route("https://webdriver.test/**", respond)
             page = await context.new_page()
-            self.assertTrue(await page.evaluate("navigator.webdriver === undefined"))
+            self.assertTrue(await page.evaluate("navigator.webdriver === false"))
             await page.goto("https://webdriver.test/main")
             self.assertEqual(len(page.frames), 2)
             for frame in page.frames:
-                self.assertTrue(await frame.evaluate("window.webdriverWasUndefined"))
+                self.assertTrue(await frame.evaluate("mw:window.webdriverWasFalse"))
 
             await page.reload()
-            self.assertTrue(await page.evaluate("window.webdriverWasUndefined"))
+            self.assertTrue(await page.evaluate("mw:window.webdriverWasFalse"))
             await page.frames[1].goto("https://webdriver.test/frame-next")
-            self.assertTrue(await page.frames[1].evaluate("window.webdriverWasUndefined"))
+            self.assertTrue(await page.frames[1].evaluate("mw:window.webdriverWasFalse"))
 
             async with page.expect_popup() as popup_info:
                 await page.get_by_role("link", name="Open").click()
             popup = await popup_info.value
             await popup.wait_for_load_state()
-            self.assertTrue(await popup.evaluate("window.webdriverWasUndefined"))
+            self.assertTrue(await popup.evaluate("mw:window.webdriverWasFalse"))
 
             await page.goto("https://webdriver.test/next")
-            self.assertTrue(await page.evaluate("window.webdriverWasUndefined"))
+            self.assertTrue(await page.evaluate("mw:window.webdriverWasFalse"))
             return {"success": True, "error": ""}
 
         with tempfile.TemporaryDirectory(prefix="zepuppeteer-webdriver-") as directory:
             async with async_playwright() as playwright:
                 await run_profiles(
-                    playwright, [Profile("webdriver-test", Path(directory))], BRAVE,
-                    task, headless=True,
+                    playwright, [Profile("webdriver-test", Path(directory))], CAMOUFOX,
+                    task,
                 )
 
 

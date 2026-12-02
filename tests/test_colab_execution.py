@@ -5,16 +5,17 @@ from html import escape
 from pathlib import Path
 import tempfile
 import unittest
+import os
 
-from zepuppeteer.brave import find_brave, launch_options
+from zepuppeteer.camoufox_browser import find_camoufox, launch_context
 from zepuppeteer.models import NeedsAttention, Profile
 from zepuppeteer.websites.colab import ColabSite
 
 
-BRAVE = find_brave()
+CAMOUFOX = find_camoufox()
 
 
-@unittest.skipUnless(BRAVE and importlib.util.find_spec("playwright"), "Requires Brave and Playwright")
+@unittest.skipUnless((os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and CAMOUFOX and importlib.util.find_spec("playwright"), "Requires Camoufox, Playwright, and a desktop display")
 class ColabExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from playwright.async_api import async_playwright
@@ -24,8 +25,7 @@ class ColabExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(temporary.name)
         self.playwright = await async_playwright().start()
         self.addAsyncCleanup(self.playwright.stop)
-        self.browser = await self.playwright.chromium.launch_persistent_context(
-            **launch_options(BRAVE, Profile("execution-test", self.root / "browser"), True))
+        self.browser = await launch_context(self.playwright, CAMOUFOX, Profile("execution-test", self.root / "browser"))
         self.addAsyncCleanup(self.browser.close)
         self.page = await self.browser.new_page()
 
@@ -78,7 +78,7 @@ class ColabExecutionTests(unittest.IsolatedAsyncioTestCase):
             }, 100);''')
         cell_id = await ColabSite(self.page).run_all_and_wait_for_last_cell(timeout_seconds=2)
         self.assertEqual(cell_id, "main-job")
-        self.assertEqual(await self.page.evaluate("window.clicks"), 1)
+        self.assertEqual(await self.page.evaluate("mw:window.clicks"), 1)
         self.assertEqual(await self.page.locator("#main-job colab-run-button .running").count(), 1)
 
     async def test_training_start_does_not_wait_for_queued_cleanup(self):
@@ -87,7 +87,7 @@ class ColabExecutionTests(unittest.IsolatedAsyncioTestCase):
                            cleanup_source="#cleanup\nsave_results()")
         cell_id = await ColabSite(self.page).run_all_and_wait_for_last_cell(timeout_seconds=0.5)
         self.assertEqual(cell_id, "main-job")
-        self.assertEqual(await self.page.evaluate("window.clicks"), 1)
+        self.assertEqual(await self.page.evaluate("mw:window.clicks"), 1)
         self.assertEqual(await self.page.locator("#cleanup colab-run-button .pending").count(), 1)
 
     async def test_cleanup_marker_is_read_from_full_monaco_source(self):
@@ -103,20 +103,20 @@ class ColabExecutionTests(unittest.IsolatedAsyncioTestCase):
             "editors => editors.forEach(editor => editor.value = '#cleanup\\nsave_results()')")
         with self.assertRaisesRegex(NeedsAttention, "no code cells outside #cleanup"):
             await ColabSite(self.page).run_all_and_wait_for_last_cell(timeout_seconds=0.5)
-        self.assertEqual(await self.page.evaluate("window.clicks"), 0)
+        self.assertEqual(await self.page.evaluate("mw:window.clicks"), 0)
 
     async def test_unreadable_source_is_not_used_as_startup_target(self):
         await self.fixture()
         await self.page.locator('#main-job textarea').evaluate("editor => editor.remove()")
         with self.assertRaisesRegex(NeedsAttention, "full source"):
             await ColabSite(self.page).run_all_and_wait_for_last_cell(timeout_seconds=0.5)
-        self.assertEqual(await self.page.evaluate("window.clicks"), 0)
+        self.assertEqual(await self.page.evaluate("mw:window.clicks"), 0)
 
     async def test_queued_last_cell_is_not_reported_as_started(self):
         await self.fixture("indicator('setup').classList.add('running'); indicator('main-job').classList.add('pending');")
         with self.assertRaisesRegex(NeedsAttention, "did not start executing"):
             await ColabSite(self.page).run_all_and_wait_for_last_cell(timeout_seconds=0.1)
-        self.assertEqual(await self.page.evaluate("window.clicks"), 1)
+        self.assertEqual(await self.page.evaluate("mw:window.clicks"), 1)
         self.assertFalse(self.page.is_closed())
 
     async def test_saved_output_is_not_evidence_of_new_execution(self):
@@ -130,7 +130,7 @@ class ColabExecutionTests(unittest.IsolatedAsyncioTestCase):
                 await self.fixture(active=state)
                 with self.assertRaisesRegex(NeedsAttention, "already has running or queued"):
                     await ColabSite(self.page).run_all_and_wait_for_last_cell(timeout_seconds=1)
-                self.assertEqual(await self.page.evaluate("window.clicks"), 0)
+                self.assertEqual(await self.page.evaluate("mw:window.clicks"), 0)
 
     async def test_blocking_dialog_requires_attention(self):
         await self.fixture("document.getElementById('dialogs').innerHTML = '<div role=dialog>Input required</div>';")
@@ -141,11 +141,11 @@ class ColabExecutionTests(unittest.IsolatedAsyncioTestCase):
         await self.fixture(code_cells=False)
         with self.assertRaisesRegex(NeedsAttention, "no rendered code cells"):
             await ColabSite(self.page).run_all_and_wait_for_last_cell(timeout_seconds=1)
-        self.assertEqual(await self.page.evaluate("window.clicks"), 0)
+        self.assertEqual(await self.page.evaluate("mw:window.clicks"), 0)
 
     async def test_invalid_job_start_timeout_is_rejected(self):
         await self.fixture()
         for timeout in (0, -1, True, "300", float("inf"), float("nan")):
             with self.subTest(timeout=timeout), self.assertRaises(ValueError):
                 await ColabSite(self.page).run_all_and_wait_for_last_cell(timeout_seconds=timeout)
-        self.assertEqual(await self.page.evaluate("window.clicks"), 0)
+        self.assertEqual(await self.page.evaluate("mw:window.clicks"), 0)

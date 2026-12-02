@@ -1,12 +1,14 @@
 """Contracts shared by profile discovery, tasks, and the workflow runner."""
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import wraps
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from playwright.async_api import BrowserContext
+    from .desktop import DesktopBrowser
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,8 @@ class Step:
     retries: int = 0
     retry_safe: bool = False
     retry_delay_seconds: float = 1
+    always_run: bool = False
+    wait_until_stop: bool = False
 
 
 @dataclass(frozen=True)
@@ -43,13 +47,15 @@ class Workflow:
 
 @dataclass(frozen=True)
 class TaskContext:
-    browser: "BrowserContext"
+    browser: "BrowserContext | DesktopBrowser"
     profile: Profile
     params: dict[str, Any]
     inputs: dict[str, Any]
     artifact_dir: Path
     run_id: str
     step_id: str
+    stop_at: datetime | None = None
+    resuming: bool = False
 
 
 class TaskResult(dict):
@@ -94,6 +100,10 @@ def normalize_task_result(value) -> TaskResult:
         if type(value["needs_attention"]) is not bool:
             raise ValueError("needs_attention must be a boolean.")
         result["needs_attention"] = value["needs_attention"]
+    if "sign_in_required" in value:
+        if type(value["sign_in_required"]) is not bool or (value["sign_in_required"] and success):
+            raise ValueError("sign_in_required must be a boolean and can only be true for a failure.")
+        result["sign_in_required"] = value["sign_in_required"]
     return result
 
 
@@ -106,6 +116,8 @@ def task_result(function):
         except Exception as error:
             result = TaskResult(success=False, error=str(error) or type(error).__name__)
             result["needs_attention"] = isinstance(error, NeedsAttention)
+            if isinstance(error, SignInRequired):
+                result["sign_in_required"] = True
             return result
     return wrapped
 
@@ -120,7 +132,15 @@ class RunSummary:
     artifact_dir: Path
     results: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
     error: str = ""
+    unfinished: bool = False
 
 
 class NeedsAttention(RuntimeError):
     """Login, MFA, or another manual prerequisite prevents unattended execution."""
+
+
+class SignInRequired(NeedsAttention):
+    """The browser explicitly requires manual sign-in for this profile."""
+
+    def __init__(self, message="Manual sign-in is required."):
+        super().__init__(message or "Manual sign-in is required.")

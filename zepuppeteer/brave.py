@@ -120,7 +120,7 @@ def browser_environment() -> dict[str, str] | None:
 
 
 @asynccontextmanager
-async def profile_network(profile: Profile, executable: str, *, platforms=None):
+async def profile_network(profile: Profile, executable: str, *, platforms=None, browser_args=None):
     """Keep a profile's VPN and namespace alive for its whole browser session."""
     from .vpn import browser_vpn, vpn_required
     from .vpn_browser import vpn_executable
@@ -146,20 +146,20 @@ async def profile_network(profile: Profile, executable: str, *, platforms=None):
             # Configuration can change while the tunnel starts. Check the
             # actual routed launch too, before Chromium can reuse an instance.
             require_closed()
-            with vpn_executable(executable, route) as wrapped:
+            options = {} if browser_args is None else {"browser_args": browser_args}
+            with vpn_executable(executable, route, **options) as wrapped:
                 yield wrapped, route
 
 
-def launch_options(executable: str, profile: Profile, headless: bool = False) -> dict:
+def launch_options(executable: str, profile: Profile) -> dict:
     args = ["--no-first-run", "--hide-crash-restore-bubble"]
-    if not headless:
-        args.append("--start-maximized")
+    args.append("--start-maximized")
     if profile.profile_directory:
         args.append(f"--profile-directory={profile.profile_directory}")
     options = {
         "executable_path": executable,
         "user_data_dir": str(profile.user_data_dir),
-        "headless": headless,
+        "headless": False,
         "args": args,
         # Imported profiles need the same desktop keyring as regular Brave.
         # Playwright's test defaults otherwise make saved cookies unreadable.

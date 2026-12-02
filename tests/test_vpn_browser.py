@@ -57,6 +57,9 @@ class VPNBrowserWrapperTests(unittest.TestCase):
             process = subprocess.run([wrapper], capture_output=True, timeout=10)
         self.assertEqual(process.returncode, 7)
 
+    def test_firefox_juggler_pipe_survives_descriptor_closure_without_chromium_flags(self):
+        self.pipe_round_trip('-juggler-pipe', browser_args=[])
+
     def test_namespace_prefix_failure_never_retries_browser_directly(self):
         started = self.root / "unexpected"
         browser = self.browser(f"from pathlib import Path\nPath({str(started)!r}).touch()\n")
@@ -111,7 +114,13 @@ class VPNBrowserWrapperTests(unittest.TestCase):
                 self.fail("An unavailable namespace must prevent browser launch")
 
     def test_playwright_pipe_bytes_survive_descriptor_closure_in_prefix(self):
-        browser = self.browser("import os\ndata=os.read(3, 8192)\nos.write(4, data)\n")
+        self.pipe_round_trip('--remote-debugging-pipe')
+
+    def pipe_round_trip(self, flag, *, browser_args=None):
+        expected = [flag, *(self.route.browser_args if browser_args is None else browser_args)]
+        browser = self.browser("import os,sys\n"
+                               + f"assert sys.argv[1:] == {expected!r}\n"
+                               + "data=os.read(3, 8192)\nos.write(4, data)\n")
         # Simulate sudo closing every inherited nonstandard fd before exec.
         prefix = self.root / "close descriptors"
         prefix.write_text(f"#!{sys.executable}\nimport os, sys\nos.closerange(3, 256)\nos.execv(sys.argv[1],sys.argv[1:])\n")
@@ -121,15 +130,15 @@ class VPNBrowserWrapperTests(unittest.TestCase):
         receive, outgoing = os.pipe()
         process = None
         try:
-            with vpn_executable(browser, self.route) as wrapper:
+            with vpn_executable(browser, self.route, browser_args=browser_args) as wrapper:
                 shim = (
                     "import fcntl,os,sys; "
                     "a=fcntl.fcntl(int(sys.argv[2]),fcntl.F_DUPFD_CLOEXEC,10); "
                     "b=fcntl.fcntl(int(sys.argv[3]),fcntl.F_DUPFD_CLOEXEC,10); "
                     "os.dup2(a,3,inheritable=True); os.dup2(b,4,inheritable=True); "
                     "os.close(a); os.close(b); "
-                    "os.execv(sys.argv[1],[sys.argv[1],'--remote-debugging-pipe'])")
-                process = subprocess.Popen([sys.executable, "-c", shim, wrapper, str(incoming), str(outgoing)],
+                    "os.execv(sys.argv[1],[sys.argv[1],sys.argv[4]])")
+                process = subprocess.Popen([sys.executable, "-c", shim, wrapper, str(incoming), str(outgoing), flag],
                                            pass_fds=(incoming, outgoing), stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE)
                 os.close(incoming)
@@ -156,11 +165,12 @@ class VPNBrowserWrapperTests(unittest.TestCase):
     def test_debugging_pipe_missing_descriptors_fails_before_starting_browser(self):
         started = self.root / "unexpected"
         browser = self.browser(f"from pathlib import Path\nPath({str(started)!r}).touch()\n")
-        with vpn_executable(browser, self.route) as wrapper:
-            process = subprocess.run([wrapper, "--remote-debugging-pipe"], capture_output=True,
-                                     close_fds=True, timeout=10)
-        self.assertNotEqual(process.returncode, 0)
-        self.assertFalse(started.exists())
+        for flag in ('--remote-debugging-pipe', '-juggler-pipe'):
+            with self.subTest(flag=flag), vpn_executable(browser, self.route) as wrapper:
+                process = subprocess.run([wrapper, flag], capture_output=True,
+                                         close_fds=True, timeout=10)
+            self.assertNotEqual(process.returncode, 0)
+            self.assertFalse(started.exists())
 
     def test_termination_stops_the_user_browser_process_group(self):
         marker = self.root / "pid"

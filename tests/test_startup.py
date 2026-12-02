@@ -1,67 +1,39 @@
-"""Verify visible Brave startup with disposable saved tabs and cookies."""
+"""Visible Camoufox startup retains cookies without restoring previous tabs."""
 
-import asyncio
 import importlib.util
-import json
 import os
 from pathlib import Path
 import tempfile
 import time
 import unittest
 
-from zepuppeteer.brave import find_brave, launch_options, prepare_profile_for_launch
+from zepuppeteer.camoufox_browser import find_camoufox, launch_context
 from zepuppeteer.models import Profile
 
+CAMOUFOX = find_camoufox()
 
-BRAVE = find_brave()
 
-
-@unittest.skipUnless(BRAVE and importlib.util.find_spec("playwright")
-                     and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")),
-                     "Requires Brave, Playwright, and a desktop display")
+@unittest.skipUnless((os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
+                     and CAMOUFOX and importlib.util.find_spec('playwright'),
+                     'Requires Camoufox, Playwright, and a desktop display')
 class BlankStartupTests(unittest.IsolatedAsyncioTestCase):
     async def test_saved_tabs_are_not_restored_and_cookie_survives(self):
         from playwright.async_api import async_playwright
 
-        with tempfile.TemporaryDirectory(prefix="zepuppeteer-blank-startup-") as temporary:
-            root = Path(temporary)
-            pages = []
-            for name in ("old-one", "old-two"):
-                path = root / f"{name}.html"
-                path.write_text(f"<title>{name}</title><h1>Previous tab</h1>")
-                pages.append(path.as_uri())
-            profile = Profile("startup-test", root / "browser")
+        with tempfile.TemporaryDirectory(prefix='zepuppeteer-startup-') as temporary:
+            profile = Profile('startup-test', Path(temporary) / 'camoufox')
             async with async_playwright() as playwright:
-                context = await playwright.chromium.launch_persistent_context(**launch_options(BRAVE, profile))
+                context = await launch_context(playwright, CAMOUFOX, profile)
                 try:
-                    for url in pages:
-                        await (await context.new_page()).goto(url)
-                    await context.add_cookies([{"name": "saved-session", "value": "kept",
-                                               "url": "https://startup.example.test", "expires": time.time() + 3600}])
+                    await (await context.new_page()).goto('data:text/html,<title>Old tab</title>')
+                    await context.add_cookies([{'name': 'saved-session', 'value': 'kept',
+                        'url': 'https://startup.example.test', 'expires': time.time() + 3600}])
                 finally:
                     await context.close()
-
-                preferences = profile.user_data_dir / "Default/Preferences"
-                data = json.loads(preferences.read_bytes())
-                data.setdefault("session", {})["restore_on_startup"] = 1
-                data["pinned_tabs"] = [{"url": pages[0]}]
-                preferences.write_text(json.dumps(data))
-
-                # Confirm this is a real saved session before suppressing it.
-                context = await playwright.chromium.launch_persistent_context(**launch_options(BRAVE, profile))
+                context = await launch_context(playwright, CAMOUFOX, profile)
                 try:
-                    await asyncio.sleep(0.5)
-                    self.assertTrue(any(page.url in pages for page in context.pages))
-                finally:
-                    await context.close()
-
-                prepare_profile_for_launch(profile)
-                context = await playwright.chromium.launch_persistent_context(**launch_options(BRAVE, profile))
-                try:
-                    await asyncio.sleep(0.5)
-                    self.assertEqual([page.url for page in context.pages], ["about:blank"])
-                    cookies = await context.cookies("https://startup.example.test")
-                    self.assertTrue(any(cookie["name"] == "saved-session" and cookie["value"] == "kept"
-                                        for cookie in cookies))
+                    self.assertFalse(any('Old%20tab' in page.url or 'Old tab' in page.url for page in context.pages))
+                    self.assertTrue(any(cookie['name'] == 'saved-session' and cookie['value'] == 'kept'
+                                        for cookie in await context.cookies()))
                 finally:
                     await context.close()

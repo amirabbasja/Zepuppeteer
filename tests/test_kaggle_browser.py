@@ -4,17 +4,18 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+import os
 from unittest.mock import patch
 
 from task_result_assertions import assert_task_failure
 
-from zepuppeteer.brave import find_brave, launch_options
+from zepuppeteer.camoufox_browser import find_camoufox, launch_context
 from zepuppeteer.models import NeedsAttention, Profile, TaskContext
 from zepuppeteer.tasks.kaggle.open_notebook import check_login, check_runtime_connection, run
 from zepuppeteer.websites.kaggle import KaggleSite
 
 
-BRAVE = find_brave()
+CAMOUFOX = find_camoufox()
 NOTEBOOK_URL = "https://www.kaggle.com/code/test-user/my-notebook"
 EDITOR = '''<!doctype html><title>My Notebook | Kaggle</title>
 <nav aria-label="Main menu, search and your account">
@@ -23,7 +24,7 @@ EDITOR = '''<!doctype html><title>My Notebook | Kaggle</title>
 <button>Draft Session: Running</button>'''
 
 
-@unittest.skipUnless(BRAVE and importlib.util.find_spec("playwright"), "Requires installed Brave and Playwright")
+@unittest.skipUnless((os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and CAMOUFOX and importlib.util.find_spec("playwright"), "Requires installed Camoufox, Playwright, and a desktop display")
 class KaggleBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from playwright.async_api import async_playwright
@@ -34,8 +35,7 @@ class KaggleBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.profile = Profile("kaggle-test", self.root / "browser")
         self.playwright = await async_playwright().start()
         self.addAsyncCleanup(self.playwright.stop)
-        self.browser = await self.playwright.chromium.launch_persistent_context(
-            **launch_options(BRAVE, self.profile, True))
+        self.browser = await launch_context(self.playwright, CAMOUFOX, self.profile)
         self.addAsyncCleanup(self.browser.close)
 
     async def serve(self, html, status=200):

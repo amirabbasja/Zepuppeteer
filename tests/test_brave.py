@@ -42,6 +42,8 @@ class BraveTests(unittest.TestCase):
         self.assertEqual([p.profile_directory for p in profiles], ["Default", "Profile 1", "Profile 10"])
         self.assertTrue(all(p.user_data_dir == self.root for p in profiles))
         options = launch_options("/usr/bin/brave-browser", profiles[1])
+        self.assertIs(options["headless"], False)
+        self.assertIn("--start-maximized", options["args"])
         self.assertIn("--profile-directory=Profile 1", options["args"])
         self.assertTrue(options["chromium_sandbox"])
         self.assertNotIn("--no-sandbox", options["args"])
@@ -145,8 +147,8 @@ class BraveTests(unittest.TestCase):
         folder = self.root / "account with spaces"
         folder.mkdir()
         output = io.StringIO()
-        with patch("zepuppeteer.cli.find_brave", return_value=None), \
-                patch("zepuppeteer.cli.install_brave") as installer, \
+        with patch("zepuppeteer.cli.find_camoufox", return_value=None), \
+                patch("zepuppeteer.cli.install_camoufox") as installer, \
                 contextlib.redirect_stdout(output):
             main(["--profiles-dir", str(self.root), "--dry-run"])
         result = json.loads(output.getvalue())
@@ -169,6 +171,9 @@ class BraveTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch("zepuppeteer.camoufox_browser._options", side_effect=lambda **options: options))
+
     def context(self):
         return SimpleNamespace(on=Mock(), close=AsyncMock(), add_init_script=AsyncMock(), pages=[])
 
@@ -226,8 +231,8 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             return {"success": True, "error": ""}
 
         launch = AsyncMock(side_effect=contexts)
-        playwright = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
-        await run_profiles(playwright, profiles, "/brave", task, headless=True)
+        playwright = SimpleNamespace(firefox=SimpleNamespace(launch_persistent_context=launch))
+        await run_profiles(playwright, profiles, "/brave", task)
         self.assertEqual(seen, ["one", "two"])
         for context in contexts:
             context.close.assert_awaited_once()
@@ -235,45 +240,43 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
     async def test_task_failure_closes_context_and_stops_next_profile(self):
         context = self.context()
         launch = AsyncMock(return_value=context)
-        playwright = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
+        playwright = SimpleNamespace(firefox=SimpleNamespace(launch_persistent_context=launch))
         task = AsyncMock(side_effect=RuntimeError("Task failed"))
         profiles = [Profile(name, Path("/tmp") / name) for name in ["one", "two"]]
         with self.assertRaisesRegex(RuntimeError, "Task failed"):
-            await run_profiles(playwright, profiles, "/brave", task, headless=True)
+            await run_profiles(playwright, profiles, "/brave", task)
         context.close.assert_awaited_once()
         launch.assert_awaited_once()
 
     async def test_reported_task_failure_closes_context_and_stops_next_profile(self):
         context = self.context()
         launch = AsyncMock(return_value=context)
-        playwright = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
+        playwright = SimpleNamespace(firefox=SimpleNamespace(launch_persistent_context=launch))
         task = AsyncMock(return_value={"success": False, "error": "Task needs attention"})
         profiles = [Profile(name, Path("/tmp") / name) for name in ("one", "two")]
         with self.assertRaisesRegex(RuntimeError, "Task needs attention"):
-            await run_profiles(playwright, profiles, "/brave", task, headless=True)
+            await run_profiles(playwright, profiles, "/brave", task)
         context.close.assert_awaited_once()
         launch.assert_awaited_once()
 
-    async def test_browser_setup_failure_closes_context_before_running_task(self):
+    async def test_driver_uses_camoufox_without_chromium_init_script(self):
         context = self.context()
-        context.add_init_script.side_effect = RuntimeError("Browser setup failed")
         launch = AsyncMock(return_value=context)
-        playwright = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
-        task = AsyncMock()
-        profiles = [Profile(name, Path("/tmp") / name) for name in ["one", "two"]]
-        with self.assertRaisesRegex(RuntimeError, "Browser setup failed"):
-            await run_profiles(playwright, profiles, "/brave", task, headless=True)
-        task.assert_not_awaited()
+        playwright = SimpleNamespace(firefox=SimpleNamespace(launch_persistent_context=launch))
+        task = AsyncMock(return_value={"success": True, "error": ""})
+        await run_profiles(playwright, [Profile("one", Path("/tmp/one"))], "/camoufox", task)
+        context.add_init_script.assert_not_awaited()
+        task.assert_awaited_once()
         context.close.assert_awaited_once()
-        launch.assert_awaited_once()
+        self.assertIs(launch.call_args.kwargs["headless"], False)
 
     async def test_cancellation_closes_active_context(self):
         context = self.context()
         launch = AsyncMock(return_value=context)
-        playwright = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch))
+        playwright = SimpleNamespace(firefox=SimpleNamespace(launch_persistent_context=launch))
         task = AsyncMock(side_effect=asyncio.CancelledError())
         with self.assertRaises(asyncio.CancelledError):
-            await run_profiles(playwright, [Profile("one", Path("/tmp/one"))], "/brave", task, headless=True)
+            await run_profiles(playwright, [Profile("one", Path("/tmp/one"))], "/brave", task)
         context.close.assert_awaited_once()
 
 
