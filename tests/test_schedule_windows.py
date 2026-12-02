@@ -30,7 +30,7 @@ class WorkflowWindowTests(unittest.IsolatedAsyncioTestCase):
         workflow = self.root / "work.toml"
         workflow.write_text('[[steps]]\nid="work"\ntask="demo.fill_form"\n')
         self.definition = {"workflow": str(workflow), "type": "daily", "start_time": "10:40", "stop_time": "11:40"}
-        self.profile = Profile("one", self.root / "profile")
+        self.profile = Profile("one", self.root / "profile", settings={"execution": {"min_profile_interval_seconds": 0, "min_platform_interval_seconds": 0, "require_vpn": False}})
         self.notify = self.enterContext(patch("zepuppeteer.scheduler.notify_scheduler_event", AsyncMock(return_value=True)))
 
     def job(self):

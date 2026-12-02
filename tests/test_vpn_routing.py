@@ -55,6 +55,7 @@ class FlagTests(unittest.TestCase):
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch("zepuppeteer.vpn.VPNRoute.verify_safety", AsyncMock()))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)

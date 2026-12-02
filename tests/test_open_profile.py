@@ -20,6 +20,7 @@ MODULE = "zepuppeteer.tasks.openProfile"
 
 class OpenProfileTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch("zepuppeteer.tasks.openProfile.profile_desktop", side_effect=lambda *a, **k: contextlib.nullcontext()))
         temporary = tempfile.TemporaryDirectory(prefix="zepuppeteer-open-profile-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name) / "accounts with spaces"
@@ -52,7 +53,13 @@ class OpenProfileTests(unittest.IsolatedAsyncioTestCase):
             "/usr/bin/brave-browser", f"--user-data-dir={self.browser_data}",
             "--profile-directory=Profile 2", "--new-window", "--start-maximized"))
         self.process.wait.assert_awaited_once()
-        self.assertEqual({file: file.read_bytes() for file in self.folder.rglob("*") if file.is_file()}, original)
+        for file, contents in original.items():
+            if file != preferences:
+                self.assertEqual(file.read_bytes(), contents)
+        updated = json.loads(preferences.read_text())
+        self.assertEqual(updated["session"], {"restore_on_startup": 1})
+        self.assertEqual(updated["download"]["default_directory"], str(self.folder / "downloads"))
+        self.assertTrue((self.folder / "logs").is_dir())
 
     async def test_named_native_profile_uses_installed_browser_data(self):
         (self.folder / "profile.toml").write_text('[profile]\nbrave_browser_displayName="Work account"\n')

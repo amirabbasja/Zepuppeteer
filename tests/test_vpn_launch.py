@@ -1,7 +1,7 @@
 """Browser launchers must hold the selected VPN until the browser has exited."""
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager, redirect_stdout
+from contextlib import asynccontextmanager, contextmanager, nullcontext, redirect_stdout
 import io
 from pathlib import Path
 import tempfile
@@ -20,6 +20,8 @@ from zepuppeteer.workflows import load_workflow
 
 class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch("zepuppeteer.browser_safety.verify_browser_route", AsyncMock()))
+        self.enterContext(patch("zepuppeteer.tasks.openProfile.profile_desktop", side_effect=lambda *a, **k: nullcontext()))
         self.enterContext(patch("zepuppeteer.camoufox_browser._options", side_effect=lambda **options: options))
         temporary = tempfile.TemporaryDirectory(prefix="zepuppeteer-launch-vpn-")
         self.addCleanup(temporary.cleanup)
@@ -95,6 +97,7 @@ class BrowserVPNLaunchTests(unittest.IsolatedAsyncioTestCase):
                         side_effect=lambda: self.events.append("VPN connected"))) as start, \
                         patch("zepuppeteer.vpn.VPNRoute.close", AsyncMock(
                             side_effect=lambda: self.events.append("VPN closed"))) as close, \
+                        patch("zepuppeteer.vpn.VPNRoute.check_connection", AsyncMock(return_value=10)), \
                         patch("zepuppeteer.vpn_browser.vpn_executable", wrapper):
                     result = await run_workflow(
                         self.playwright, [self.profile], "/brave", workflow,

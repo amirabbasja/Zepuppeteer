@@ -150,7 +150,9 @@ class WorkflowRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(temporary.name)
         self.state = StateStore(self.root / "runs.sqlite")
         self.addCleanup(self.state.connection.close)
-        self.profiles = [Profile(name, self.root / name) for name in ["one", "two"]]
+        self.profiles = [Profile(name, self.root / name, settings={"execution": {"retry_delay_seconds": 0,
+                                                                                "max_retry_delay_seconds": 0}})
+                         for name in ["one", "two"]]
         self.contexts = [self.context(), self.context()]
         self.launch = AsyncMock(side_effect=self.contexts)
         self.playwright = SimpleNamespace(firefox=SimpleNamespace(launch_persistent_context=self.launch))

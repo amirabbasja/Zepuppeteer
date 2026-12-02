@@ -222,7 +222,9 @@ zepuppeteer/
   profiles.py                  # Browser data discovery and profile selection
   workflows.py                 # Workflow schema and task module resolution
   schedule_config.py           # JSON schedule validation and timezone-aware recurrence
-  scheduler.py                 # Persistent due times and sequential scheduled execution
+  scheduler.py                 # Persistent due times and concurrent profile scheduling
+  schedule_worker.py           # Isolated scheduled browser/desktop worker
+  profile_desktop.py           # Profile display assignments and on-demand VNC lifecycle
   camoufox_browser.py          # Camoufox discovery, Firefox launch config, VPN options
   brave.py                     # Brave lookup and native profile/network helpers
   runner.py                    # Workflow and legacy task execution
@@ -955,21 +957,155 @@ named workflow TOMLs and groups. Paths are relative to the working directory.
 Profile selection also supports `--group`, repeated `--profile`, and repeated
 `--tag`. By default the scheduler scans every 30 seconds; change this with
 `--poll-seconds`. Keep the process running for continuous scheduling, and restart
-it after editing the JSON or workflow files. Ctrl+C stops it and closes the active
-browser. For one scan of currently due work, then exit:
+it after editing the JSON or workflow files. Ctrl+C stops it and waits for all active
+browsers, VPNs, and profile desktops to close. To drain work due at startup, then exit:
 
 ```bash
 python -m zepuppeteer schedule --schedule ./schedules/schedule.json --once --no-install
 python -m zepuppeteer history
 ```
 
-Tasks run sequentially across all selected profiles and use the existing browser,
-VPN, artifact, and workflow-history handling. One task's failure is recorded and
+The scheduler runs up to two profiles simultaneously by default. Use
+`--max-concurrent N` to set the limit, or `--max-concurrent 1` for sequential
+execution. Jobs using the same profile or browser-data directory queue behind
+one another; each workflow's steps remain ordered. Due-time scans continue while
+long jobs are running. `--once` waits for all jobs due at startup, including queued
+jobs, and attempts each at most once.
+
+Each scheduled occurrence runs in a separate worker process with its own visible
+VNC desktop, browser, and configured VPN. It uses the existing artifact and
+workflow-history handling. One task's failure is recorded and
 does not prevent other tasks or profiles from running. Every completed task
 returns a dictionary with `success` (a boolean) and `error` (an empty string on
 success, otherwise the error description). A `NeedsAttention` failure includes
 its exact message. Results appear in the workflow summary's `results` object,
 per-step execution history, and the scheduler's JSON result output.
+
+### On-demand profile desktops
+
+Install the native desktop prerequisites once (Ubuntu/Debian):
+
+```bash
+sudo apt-get install -y tigervnc-standalone-server tigervnc-viewer openbox xauth x11-utils
+```
+
+VPN browser verification and restriction checks also require the human desktop
+extra and local Tesseract, including for scheduled driver exceptions:
+
+```bash
+python -m pip install -e '.[human]'
+python scripts/install_ocr.py
+```
+
+The launcher also finds user-local desktop executables in `data/desktop/bin/`.
+Use that location for a local Openbox/viewer runtime when system installation is
+unavailable. That runtime is ignored by Git; provision the prerequisites again
+when moving to another host.
+
+`createProfile` assigns each account a persistent display number, saved in
+`profiles/<id>/.desktop.json`, without changing its existing `profile.toml`.
+The scheduler assigns displays to older profiles automatically. `profiles` and
+schedule dry runs show `desktop_display`; unassigned profiles show `null` until
+creation or a real scheduler start. Dry runs never allocate or start desktops.
+
+The main desktop stays running. A profile's TigerVNC server and window manager
+start only when its browser is needed. After the browser and VPN finish, the
+worker stops that profile's desktop, including on errors or cancellation.
+`openProfile` and the manual login session in `createProfile` use the same lifecycle
+and open a VNC viewer window on the main desktop. Close the browser to finish the
+session; closing just the viewer disconnects the view. Clipboard sharing with
+the main desktop is disabled.
+Saved cookies, browser data, and the desktop assignment persist between jobs.
+No idle profile desktop stays running between scheduled occurrences.
+
+The worker prints the active VNC Unix socket path, which a compatible local VNC
+viewer can open from the main desktop. For example, replace SOCKET below with
+the printed path:
+
+```bash
+vncviewer -AcceptClipboard=0 -SendClipboard=0 SOCKET
+```
+
+Each desktop has independent mouse, keyboard focus, and clipboard state.
+VNC listens on a private Unix socket with
+mode `0600`, and X11 uses a private authentication cookie; no TCP listener is
+opened. Logs are saved in `profiles/<id>/desktop.log`. The next launch can clean
+up a desktop left by a killed worker after verifying its recorded process identity;
+existing unowned displays are never stopped or reused. Only the assigned profile
+desktop is managed; the main display is never terminated.
+
+Openbox is the default when installed. Another supported installed window manager
+is selected when available, or set `ZEPUPPETEER_WINDOW_MANAGER` to a command and
+arguments for your preferred manager. Every browser remains visible in its VNC
+session; human workflows continue using local screenshots/OCR and OS input.
+
+```bash
+python -m zepuppeteer schedule --max-concurrent 2 --no-install
+```
+
+### Profile isolation, VPN verification, and execution limits
+
+Each scheduled occurrence runs in its own process, with at most one active job
+for a profile. Cross-process leases lock the canonical browser-data directory,
+including aliases, throughout the session. Manual setup and opening commands
+use the same lease, so another scheduler, checkout, or differently named profile
+cannot open that data at the same time. Human input and screenshots are serialized
+inside each worker's separate visible desktop.
+
+Browser downloads go to `profiles/<id>/downloads/`. Worker output and browser
+diagnostics go to separate files in `profiles/<id>/logs/`, with one run identifier
+per occurrence. Each worker has a private `0700` temporary directory and its own
+`TMPDIR`, `TMP`, and `TEMP`; it is removed on completion or cancellation. These
+environment settings are never changed in the scheduler process. Task artifacts
+remain separated by run, profile, step, and attempt.
+
+Scheduled browser jobs require a VPN by default. Configure `[profile] use_vpn = true`
+and the credentials under `[profile.vpn]`. Before browser launch, the VPN verifies
+the namespace's interfaces, IPv4/IPv6 routes, resolver configuration, numeric-IP
+connectivity, and hostname resolution. It temporarily disables its own tunnel
+interface and verifies that direct egress fails, then restores the interface.
+The visible browser subsequently opens numeric-IP and hostname verification pages;
+local screenshot OCR must match their exit addresses to probes through that VPN
+before workflow navigation starts. Firefox DNS-over-HTTPS is disabled for these
+sessions. Verification results are saved in `logs/vpn-verification.json`.
+
+Optional `profile.vpn.expected_exit_ips` accepts a list of provider IP addresses
+or CIDRs. The session also checks VPN health during tasks and before native input;
+a changed exit IP or failed check stops work and pauses the profile. Separate
+tunnels may legitimately use the same public exit address; distinct public IPs
+depend on the VPN provider configuration.
+
+Set limits in the profile's TOML (these are the defaults):
+
+```toml
+[settings.execution]
+require_vpn = true
+max_attempts = 3
+retry_delay_seconds = 30
+max_retry_delay_seconds = 300
+min_profile_interval_seconds = 1
+min_platform_interval_seconds = 1
+min_action_interval_seconds = 0.5
+vpn_check_interval_seconds = 15
+```
+
+Job-start limits apply per profile and platform in the scheduler's shared database;
+OS-input limits apply within each worker. Retry attempts and exponential backoff
+are persisted across restarts. A scheduled window gets at most `max_attempts`
+attempts, with pending cleanup eligible on the final attempt. A step also cannot
+exceed that attempt limit, including after recovery. Set `require_vpn = false`
+explicitly only for local/offline work that needs no VPN. Rate intervals may be
+zero to disable that particular throttle; retry delays must stay within the
+configured maximum, and the health-check interval must be positive.
+
+CAPTCHA, identity verification, HTTP 429, access restrictions, and other
+`NeedsAttention` prerequisites pause the entire profile across jobs and restarts.
+They are not retried automatically. Generic detection reads visible English
+challenge/access messages through local OCR; website adapters should report
+additional or localized restrictions with `NeedsAttention` or `ProfileBlocked`.
+After resolving the issue manually, use `python -m zepuppeteer resume-profile PROFILE`
+to allow future jobs. Completed, failed, and skipped occurrences remain in history.
+Screenshot text is processed locally; no external vision service is required.
 
 **When a task confirms that the browser needs sign-in, all automated tasks for that
 profile pause across workflows and restarts.** The detecting step fails. Each
@@ -1496,7 +1632,8 @@ ISO timestamp with timezone offset):
 python -m zepuppeteer run --workflow colab_driver_session --profile acc-5 --stop-time 11:40 --no-trace
 ```
 
-Jobs run sequentially. Recovery resumes unfinished workflows from their saved
+Independent profiles can run concurrently, subject to `--max-concurrent`; jobs
+for one profile queue. Recovery resumes unfinished workflows from their saved
 steps, including overdue workflows. A missed stop time triggers a Telegram notice
 that the workflow could not finalize properly before its cutoff; remaining tasks
 continue. An interrupted keep-alive step keeps its original cutoff. If that
@@ -2093,6 +2230,9 @@ with `uv run`.
 | `mkdir -p schedules` | Create the local schedule directory ignored by Git. |
 | `cp examples/schedule.json schedules/schedule.json` | Copy the schedule template for editing with your profile IDs and timing. |
 | `python -m zepuppeteer schedule --dry-run` | Validate the JSON schedule and preview resolved tasks and due times without side effects. |
+| `sudo apt-get install -y tigervnc-standalone-server tigervnc-viewer openbox xauth x11-utils` | Install the VNC server, window manager, X11 authentication, and display readiness tools for profile desktops. |
+| `vncviewer -AcceptClipboard=0 -SendClipboard=0 SOCKET` | View an active profile desktop from its printed Unix socket without sharing clipboards. |
+| `python -m zepuppeteer schedule --max-concurrent 2 --no-install` | Run up to two profile jobs concurrently, starting and stopping each assigned desktop as needed. |
 | `python -m zepuppeteer schedule --no-install` | Continuously execute due tasks using their installed browsers on your desktop. |
 | `python -m zepuppeteer schedule --schedule PATH` | Run the scheduler with a particular JSON configuration file. |
 | `python -m zepuppeteer schedule --once --no-install` | Run currently due tasks once and exit, reporting failure if any task fails. |
@@ -2100,7 +2240,7 @@ with `uv run`.
 | `python -m zepuppeteer vpnCheck PROFILE` | Check HTTPS connectivity through the profile's configured VPN without opening Brave. |
 | `python -m zepuppeteer vpnCheck PROFILE --timeout 20 --url https://1.1.1.1/cdn-cgi/trace` | Check VPN connectivity with an explicit timeout and HTTPS probe URL. |
 | `python -m zepuppeteer history` | Print recent workflow execution history as JSON. |
-| `python -m zepuppeteer resume-profile PROFILE` | Clear a profile's sign-in pause after manual login so future tasks can run. |
+| `python -m zepuppeteer resume-profile PROFILE` | Clear sign-in, CAPTCHA, access, or VPN-verification pauses after manual resolution so future tasks can run. |
 | `python -m zepuppeteer history --limit 10` | Show at most ten recent workflow runs. |
 | `python -m zepuppeteer history --run-id RUN_ID` | Show profile and step results for a particular run. |
 | `python -m zepuppeteer history --state-db /path/to/runs.sqlite` | Read history from a specific SQLite database. |
@@ -2139,8 +2279,9 @@ Common options can be combined with the commands that support them:
 | `--artifacts-dir PATH` | Choose the task-output and failure-evidence root for `run` or `schedule`. |
 | `--no-trace` | Disable Playwright trace recording for `run` or `schedule`. |
 | `--schedule PATH` | Select the scheduler JSON file (default `./schedules/schedule.json`). |
+| `--max-concurrent N` | Limit simultaneous scheduled profile jobs (default 2); use 1 for sequential execution. |
 | `--poll-seconds SECONDS` | Set the positive number of seconds between scheduler scans (default 30). |
-| `--once` | Process due scheduled tasks in one scan, then exit. |
+| `--once` | Drain tasks due at scheduler startup, including queued tasks, then exit. |
 | `--brave-dir PATH` | Override native Brave's user-data root for import or export. |
 | `--copy` | Preserve the transfer source instead of moving it during import or export. |
 | `--replace` | Back up and replace an existing matching transfer destination during import or export. |

@@ -9,6 +9,16 @@ tags = ["reports", "team-a"]
 [settings]
 timezone = "Asia/Tehran"
 
+[settings.execution]
+require_vpn = true
+max_attempts = 3
+retry_delay_seconds = 30
+max_retry_delay_seconds = 300
+min_profile_interval_seconds = 1
+min_platform_interval_seconds = 1
+min_action_interval_seconds = 0.5
+vpn_check_interval_seconds = 15
+
 [settings.portal_a]
 base_url = "https://example.com"
 
@@ -28,9 +38,13 @@ notebook_url = "https://colab.research.google.com/notebooks/intro.ipynb"
 
 # Uncomment one VPN configuration to use: python -m zepuppeteer vpnCheck <account>
 # Paths are relative to this profile.toml. WireGuard checks require Linux.
+# Scheduled browsers require a VPN by default. Enable routing as well as credentials:
+# [profile]
+# use_vpn = true
 # [profile.vpn]
 # vpn_protocol = "wireguard"
 # wireguard_file = "tunnel.conf"
+# expected_exit_ips = ["203.0.113.10/32"] # Optional actual provider exit IP/CIDR; replace this documentation address.
 #
 # [profile.vpn]
 # vpn_protocol = "v2ray"

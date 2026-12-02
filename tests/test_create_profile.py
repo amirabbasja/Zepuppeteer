@@ -28,6 +28,7 @@ BRAVE = find_brave()
 
 class CreateProfileTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch("zepuppeteer.tasks.openProfile.profile_desktop", side_effect=lambda *a, **k: contextlib.nullcontext()))
         temporary = tempfile.TemporaryDirectory(prefix="zepuppeteer-create-profile-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name) / "profiles"
@@ -195,7 +196,8 @@ class CreateProfileTests(unittest.IsolatedAsyncioTestCase):
                 "cosmeticFilteringV2"]["*,*"]["setting"], {"cosmeticFilteringV2": 1})
             self.assertEqual(updated.pop("brave"), {
                 "reduce_language": True, "enable_window_closing_confirm": False})
-            self.assertEqual(updated, {"session": {"restore_on_startup": 5}, "pinned_tabs": []})
+            self.assertEqual(updated, {"session": {"restore_on_startup": 5}, "pinned_tabs": [],
+                                       "download": {"default_directory": str(folder / "downloads")}})
             self.assertEqual((browser / "Preferences.before-zepuppeteer-privacy").read_bytes(),
                              original_preferences)
 

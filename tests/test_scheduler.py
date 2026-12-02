@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
+from contextlib import asynccontextmanager, nullcontext, redirect_stderr, redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
@@ -104,7 +104,7 @@ class ScheduleFixture:
         self.path = self.root / "schedules" / "schedule.json"
         self.path.parent.mkdir()
         self.database = self.root / "data" / "runs.sqlite"
-        self.profiles = [Profile(name, self.root / "profiles" / name / "src") for name in ("one", "two")]
+        self.profiles = [Profile(name, self.root / "profiles" / name / "src", settings={"execution": {"min_profile_interval_seconds": 0, "min_platform_interval_seconds": 0, "require_vpn": False}}) for name in ("one", "two")]
         for profile in self.profiles:
             profile.user_data_dir.mkdir(parents=True)
         self.data = {
@@ -679,14 +679,14 @@ class SchedulerTests(ScheduleFixture, unittest.IsolatedAsyncioTestCase):
             if job.id == "pipeline":
                 return SimpleNamespace(status="failed", run_id="bad-run", results={"one": {
                     "safe": {"task": "kaggle.open_notebook", "status": "success", "success": True, "error": ""},
-                    "bad": {"task": "colab_driver.start_runtime", "status": "failed", "success": False, "error": "MFA required"}}})
+                    "bad": {"task": "colab_driver.start_runtime", "status": "failed", "success": False, "error": "Temporary network failure"}}})
             return {"success": True, "error": ""}
         with ScheduleStore(self.database) as state:
             failed = await self.scan(state, execute, jobs=[pipeline, safe, alias, self.jobs[1]])
             self.assertEqual(failed, 1)
             self.assertEqual(seen, ["pipeline", "notebook", "notebook"])
             self.assertEqual(state.entry(alias)["status"], "suspended")
-            self.assertEqual(state.entry(pipeline)["error"], "MFA required")
+            self.assertEqual(state.entry(pipeline)["error"], "Temporary network failure")
             self.assertEqual(state.entry(safe)["status"], "success")
 
     async def test_attention_exception_is_reported_as_exact_error_text(self):
@@ -695,7 +695,8 @@ class SchedulerTests(ScheduleFixture, unittest.IsolatedAsyncioTestCase):
         with ScheduleStore(self.database) as state:
             self.assertEqual(await self.scan(state, self.execute), 1)
             row = state.entry(self.jobs[0])
-            self.assertEqual(row["status"], "suspended")
+            self.assertEqual(row["status"], "failed")
+            self.assertEqual(state.sign_in_reason("one"), "Account MFA required")
             self.assertEqual(row["error"], "Account MFA required")
 
     async def test_malformed_dictionary_result_is_a_failure_and_is_suspended(self):
@@ -815,7 +816,7 @@ os._exit(23)  # Simulate a crash without cleanup or closing the database.
         self.execute.side_effect = asyncio.CancelledError
         with ScheduleStore(self.database) as state:
             with self.assertRaises(asyncio.CancelledError):
-                await self.scan(state, self.execute)
+                await run_scheduler(self.jobs, self.execute, state, once=True, clock=lambda: NOW, max_concurrent=1)
             self.execute.assert_awaited_once()
             self.assertEqual(state.entry(self.jobs[0])["status"], "cancelled")
             self.assertIsNone(state.entry(self.jobs[0])["last_success_at"])
@@ -841,11 +842,163 @@ os._exit(23)  # Simulate a crash without cleanup or closing the database.
         self.assertEqual(self.database.read_bytes(), before)
 
 
+class SchedulerConcurrencyTests(ScheduleFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_independent_profiles_overlap_and_same_profile_jobs_queue(self):
+        one, two = self.load()
+        jobs = [one, replace(one, id="another"), two]
+        running, seen = set(), []
+        both_started = asyncio.Event()
+
+        async def execute(job):
+            name = job.profile.name
+            self.assertNotIn(name, running)
+            running.add(name)
+            seen.append((name, job.id))
+            if len(running) == 2:
+                both_started.set()
+            await both_started.wait()
+            running.remove(name)
+            return TaskResult()
+
+        with ScheduleStore(self.database) as state:
+            failures = await asyncio.wait_for(run_scheduler(jobs, execute, state, once=True,
+                                                            clock=lambda: NOW), 2)
+            self.assertEqual(failures, 0)
+            self.assertEqual([state.entry(job)["status"] for job in jobs], ["success"] * 3)
+        self.assertEqual(seen, [("one", "notebook"), ("two", "notebook"), ("one", "another")])
+
+    async def test_concurrency_limit_and_shared_browser_directory(self):
+        one, two = self.load()
+        three = replace(one, profile=replace(one.profile, name="three", user_data_dir=self.root / "three"))
+        for limit, shared, expected in ((1, False, 1), (2, False, 2), (3, True, 1)):
+            with self.subTest(limit=limit, shared=shared):
+                jobs = [one, two, three]
+                if shared:
+                    jobs = [replace(job, profile=replace(job.profile, user_data_dir=one.profile.user_data_dir)) for job in jobs]
+                running = maximum = 0
+
+                async def execute(job):
+                    nonlocal running, maximum
+                    running += 1
+                    maximum = max(maximum, running)
+                    await asyncio.sleep(0)
+                    running -= 1
+                    return TaskResult()
+
+                with ScheduleStore(self.root / f"limit-{limit}-{shared}.sqlite") as state:
+                    await run_scheduler(jobs, execute, state, once=True, clock=lambda: NOW, max_concurrent=limit)
+                self.assertEqual(maximum, expected)
+
+    async def test_newly_due_work_starts_while_another_job_is_waiting(self):
+        one, two = self.load()
+        current = NOW
+        other_started, finished = asyncio.Event(), asyncio.Event()
+        with ScheduleStore(self.database) as state:
+            for job in (one, two):
+                state.sync(job, NOW)
+            with state.connection:
+                state.connection.execute("UPDATE schedule_entries SET next_run_at=? WHERE profile='two'",
+                                         ((NOW + timedelta(minutes=1)).isoformat(),))
+
+            async def execute(job):
+                nonlocal current
+                if job.profile.name == "one":
+                    current += timedelta(minutes=1)
+                    await other_started.wait()
+                    finished.set()
+                else:
+                    other_started.set()
+                return TaskResult()
+
+            task = asyncio.create_task(run_scheduler([one, two], execute, state, clock=lambda: current,
+                                                      poll_seconds=0.01))
+            try:
+                await asyncio.wait_for(finished.wait(), 2)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertTrue(other_started.is_set())
+
+    async def test_once_does_not_pick_up_future_occurrences_while_draining(self):
+        one, two = self.load()
+        current = NOW
+        with ScheduleStore(self.database) as state:
+            for job in (one, two):
+                state.sync(job, NOW)
+            with state.connection:
+                state.connection.execute("UPDATE schedule_entries SET next_run_at=? WHERE profile='two'",
+                                         ((NOW + timedelta(minutes=1)).isoformat(),))
+
+            async def execute(job):
+                nonlocal current
+                current += timedelta(hours=1)
+                return TaskResult()
+
+            execute = AsyncMock(side_effect=execute)
+            await run_scheduler([one, two], execute, state, once=True, clock=lambda: current)
+            execute.assert_awaited_once_with(one)
+            self.assertEqual(state.entry(two)["status"], "pending")
+
+    async def test_cancellation_waits_for_all_active_profiles_and_leaves_queue_pending(self):
+        one, two = self.load()
+        jobs = [one, two, replace(one, id="later")]
+        running, closed = set(), set()
+        ready = asyncio.Event()
+
+        async def execute(job):
+            running.add(job.profile.name)
+            if len(running) == 2:
+                ready.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.add(job.profile.name)
+
+        with ScheduleStore(self.database) as state:
+            task = asyncio.create_task(run_scheduler(jobs, execute, state, once=True, clock=lambda: NOW))
+            try:
+                await asyncio.wait_for(ready.wait(), 2)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertEqual(closed, {"one", "two"})
+            self.assertEqual([state.entry(job)["status"] for job in jobs], ["cancelled", "cancelled", "pending"])
+
+    async def test_invalid_concurrency_does_not_claim_jobs(self):
+        jobs = self.load()
+        with ScheduleStore(self.database) as state:
+            for limit in (0, -1, True, 1.5, "2"):
+                with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "positive integer"):
+                    await run_scheduler(jobs, AsyncMock(), state, once=True, max_concurrent=limit)
+            self.assertEqual(state.connection.execute("SELECT count(*) FROM schedule_entries").fetchone()[0], 0)
+
+
 class SchedulerCLITests(ScheduleFixture, unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("zepuppeteer.camoufox_browser._options", side_effect=lambda **options: options))
         super().setUp()
+        self.enterContext(patch("zepuppeteer.camoufox_browser.profile_options", AsyncMock(return_value={})))
+        async def direct_task(task, ctx):
+            return await task(ctx)
+        self.enterContext(patch("zepuppeteer.browser_safety.run_guarded_task", side_effect=direct_task))
+        self.enterContext(patch("zepuppeteer.telegram_bot._telegram_credentials", return_value=("", "")))
         self.enterContext(patch.dict("os.environ", {"DISPLAY": ":1"}))
+        self.enterContext(patch("zepuppeteer.profile_desktop.desktop_dependencies"))
+        self.enterContext(patch("zepuppeteer.schedule_worker.profile_desktop", side_effect=lambda _: nullcontext()))
+        self.enterContext(patch("zepuppeteer.schedule_worker.profile_runtime", side_effect=lambda *a, **k: nullcontext()))
+        import zepuppeteer.cli as cli
+        from zepuppeteer.schedule_worker import job_payload, run_payload
+        self.enterContext(patch("zepuppeteer.schedule_worker.resolve_tasks", side_effect=lambda w: cli.resolve_tasks(w)))
+
+        async def worker(job, state, args):
+            # Exercise the real worker/runner against a separate DB connection;
+            # process spawning and real desktop lifecycle have dedicated tests.
+            payload = json.loads(json.dumps(job_payload(job, state, args), default=str))
+            payload["profile"]["settings"]["execution"] = {"require_vpn": False}
+            return SimpleNamespace(**(await run_payload(payload)))
+        self.worker = self.enterContext(patch("zepuppeteer.schedule_worker.execute_scheduled_job", side_effect=worker))
 
     def test_browser_execution_requires_a_desktop_display(self):
         self.load()
@@ -868,10 +1021,14 @@ class SchedulerCLITests(ScheduleFixture, unittest.TestCase):
         output = io.StringIO()
         with patch("zepuppeteer.cli.find_camoufox", return_value=None), \
                 patch("zepuppeteer.cli.install_camoufox") as installer, redirect_stdout(output):
-            self.invoke("--dry-run", "--profile", "two")
+            self.invoke("--dry-run", "--profile", "two", "--max-concurrent", "4")
         plan = json.loads(output.getvalue())
         self.assertEqual([job["profile"] for job in plan["scheduled_tasks"]], ["two"])
         self.assertTrue(plan["scheduled_tasks"][0]["due"])
+        self.assertEqual(plan["max_concurrent"], 4)
+        self.assertEqual(plan["desktop_lifecycle"], "on-demand")
+        self.assertIsNone(plan["scheduled_tasks"][0]["desktop_display"])
+        self.assertFalse(list((self.root / "profiles").rglob(".desktop.json")))
         self.assertFalse(self.database.parent.exists())
         self.assertFalse((self.root / "artifacts").exists())
         installer.assert_not_called()
@@ -924,6 +1081,12 @@ class SchedulerCLITests(ScheduleFixture, unittest.TestCase):
                 self.invoke("--poll-seconds", value, "--dry-run")
             self.assertEqual(error.exception.code, 2)
 
+    def test_invalid_concurrency_is_rejected(self):
+        for value in ("0", "-1", "nan", "1.5", "true"):
+            with self.subTest(value=value), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                self.invoke("--max-concurrent", value, "--dry-run")
+            self.assertEqual(error.exception.code, 2)
+
     def test_scheduler_lock_prevents_overlap_and_releases_on_exit(self):
         with scheduler_lock(self.database):
             with self.assertRaisesRegex(RuntimeError, "Another scheduler"):
@@ -951,7 +1114,6 @@ class SchedulerCLITests(ScheduleFixture, unittest.TestCase):
             seen.append((ctx.profile.name, ctx.params))
             if ctx.profile.name == "one":
                 raise RuntimeError("first profile failed")
-            contexts[0].close.assert_awaited_once()
             return TaskResult(outputs={"completed": True})
         with patch.dict("sys.modules", {"playwright": ModuleType("playwright"), "playwright.async_api": module}), \
                 patch("zepuppeteer.cli.find_camoufox", return_value="/brave"), \

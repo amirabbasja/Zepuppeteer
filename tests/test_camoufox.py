@@ -1,7 +1,7 @@
 """Driver selection, persistent logins, and Firefox VPN behavior."""
 
 import asyncio
-from contextlib import asynccontextmanager, redirect_stdout
+from contextlib import asynccontextmanager, nullcontext, redirect_stdout
 import io
 import json
 import os
@@ -134,6 +134,8 @@ class CamoufoxTests(unittest.TestCase):
 
 class CamoufoxLaunchTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch("zepuppeteer.browser_safety.verify_browser_route", AsyncMock()))
+        self.enterContext(patch("zepuppeteer.tasks.camoufox_profile.profile_desktop", side_effect=lambda *a, **k: nullcontext()))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -195,6 +197,8 @@ class CamoufoxLaunchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.call_args.args[0].user_data_dir, account / 'camoufox')
         self.assertEqual(run.call_args.args[1], '/camoufox')
         self.assertTrue((account / 'camoufox').is_dir())
+        self.assertEqual(json.loads((account / '.desktop.json').read_text())["display"],
+                         result.outputs["desktop_display"])
 
     async def test_manual_login_uses_native_process_and_waits_before_vpn_cleanup(self):
         events = []
@@ -214,8 +218,9 @@ class CamoufoxLaunchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, ['vpn-open', 'browser-exited', 'vpn-close'])
         self.assertEqual(spawn.call_args.args,
             ('/vpn-wrapper', '-no-remote', '-new-instance', '-profile', str(self.profile.user_data_dir)))
-        self.assertEqual(spawn.call_args.kwargs['stdout'], asyncio.subprocess.DEVNULL)
-        self.assertEqual(spawn.call_args.kwargs['stderr'], asyncio.subprocess.DEVNULL)
+        self.assertTrue(spawn.call_args.kwargs['stdout'].closed)
+        self.assertEqual(spawn.call_args.kwargs['stdout'], spawn.call_args.kwargs['stderr'])
+        self.assertTrue(spawn.call_args.kwargs['stderr'].closed)
         options = self.options.call_args.kwargs
         self.assertEqual(options['executable_path'], '/real/camoufox')
         self.assertIs(options['headless'], False)
