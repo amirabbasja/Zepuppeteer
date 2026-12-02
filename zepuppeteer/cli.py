@@ -4,7 +4,6 @@ import argparse
 import asyncio
 from contextlib import AsyncExitStack
 from dataclasses import asdict
-from datetime import datetime
 import importlib.util
 import inspect
 import json
@@ -69,6 +68,16 @@ def _positive_seconds(value):
     return seconds
 
 
+def _positive_integer(value):
+    try:
+        number = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Must be a positive integer.") from error
+    if number < 1:
+        raise argparse.ArgumentTypeError("Must be a positive integer.")
+    return number
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
         description="Run Camoufox workflows using a driver or native desktop input across profiles.",
@@ -95,6 +104,8 @@ def parser() -> argparse.ArgumentParser:
     schedule.add_argument("--schedule", default="./schedules/schedule.json", help="JSON schedule configuration")
     schedule.add_argument("--poll-seconds", type=_positive_seconds, default=30,
                           help="Seconds between due-task scans (default: 30)")
+    schedule.add_argument("--max-concurrent", type=_positive_integer, default=2,
+                          help="Maximum simultaneous profile jobs (default: 2; use 1 for sequential execution)")
     schedule.add_argument("--once", action="store_true", help="Run currently due tasks once, then exit")
     _state_argument(schedule)
     schedule.add_argument("--artifacts-dir", default="./artifacts", help="Task output and failure evidence root")
@@ -139,7 +150,7 @@ def parser() -> argparse.ArgumentParser:
     _state_argument(history)
     history.add_argument("--limit", default=20, type=int)
     history.add_argument("--run-id", help="Show profile and step details for one run")
-    resume = commands.add_parser("resume-profile", help="Allow future tasks after manually signing in to a paused profile")
+    resume = commands.add_parser("resume-profile", help="Allow future tasks after resolving sign-in, CAPTCHA, access, or VPN verification pauses")
     resume.add_argument("profile_name", help="Profile directory name")
     _state_argument(resume)
     return result
@@ -157,10 +168,13 @@ def legacy_parser() -> argparse.ArgumentParser:
 
 
 def _profile_json(profile):
+    from .profile_desktop import assigned_display
+    from .execution_policy import execution_policy
     # Settings may contain account-specific data; discovery output omits their contents.
     return {"name": profile.name, "user_data_dir": str(profile.user_data_dir),
             "profile_directory": profile.profile_directory, "enabled": profile.enabled, "tags": profile.tags,
-            "browser_display_name": profile.browser_display_name}
+            "browser_display_name": profile.browser_display_name, "desktop_display": assigned_display(profile),
+            "execution": asdict(execution_policy(profile))}
 
 
 async def run(args) -> None:
@@ -196,7 +210,7 @@ async def _run(args) -> None:
     if command == "resume-profile":
         with StateStore(args.state_db) as state:
             resumed = state.resume_profile(args.profile_name)
-        print(f"Profile {args.profile_name!r} " + ("resumed." if resumed else "has no sign-in pause."))
+        print(f"Profile {args.profile_name!r} " + ("resumed." if resumed else "has no active pause."))
         return
     if command in {"removeProfile", "remove-profile"}:
         from .tasks.removeProfile import removeProfile
@@ -294,14 +308,43 @@ async def _run(args) -> None:
                 item["sign_in_required"] = pauses[item["name"]]
         if scheduled_jobs:
             plan["schedule"] = str(Path(args.schedule).expanduser().resolve())
+            plan["max_concurrent"] = args.max_concurrent
+            plan["desktop_lifecycle"] = "on-demand"
             plan["scheduled_tasks"] = schedule_plan(scheduled_jobs, args.state_db)
             for item, job in zip(plan["scheduled_tasks"], scheduled_jobs):
                 item["browser"] = "camoufox"
                 item["automation"] = workflow_backend(job.workflow)
                 item["user_data_dir"] = str(job.profile.user_data_dir)
+                item["desktop_display"] = _profile_json(job.profile)["desktop_display"]
             plan["state_db"] = str(Path(args.state_db).expanduser().resolve())
             plan["artifacts_dir"] = str(Path(args.artifacts_dir).expanduser().resolve())
         print(json.dumps(plan, indent=2))
+        return
+    if scheduled_jobs:
+        from .profile_desktop import assign_desktop, desktop_dependencies
+        from .schedule_worker import execute_scheduled_job
+
+        # Install/locate the binary once; each worker owns its browser session.
+        async with AsyncExitStack() as preparation:
+            _, args.executable = await _browser_session("desktop", args, preparation)
+        desktop_dependencies()
+        with scheduler_lock(args.state_db), ScheduleStore(args.state_db) as state:
+            for profile in profiles:
+                assign_desktop(profile)
+
+            async def execute(job):
+                return await execute_scheduled_job(job, state, args)
+
+            print(f"Watching {len(scheduled_jobs)} scheduled task(s); "
+                  f"up to {args.max_concurrent} simultaneous profiles; poll interval {args.poll_seconds:g}s.", flush=True)
+            from .telegram_bot import telegram_scheduler_bot
+            async with telegram_scheduler_bot(scheduled_jobs, state,
+                                              profiles_dir=args.profiles_dir, config_dir=args.config_dir):
+                failed = await run_scheduler(scheduled_jobs, execute, state, poll_seconds=args.poll_seconds,
+                                             once=args.once, artifact_root=args.artifacts_dir,
+                                             max_concurrent=args.max_concurrent)
+        if failed:
+            raise RuntimeError(f"{failed} scheduled task(s) failed; inspect workflow history for details.")
         return
     # Validate task and environment before changing the system.
     task = load_task(task_filename) if task_filename else None
@@ -336,27 +379,6 @@ async def _run(args) -> None:
             if summary.failed:
                 raise RuntimeError(f"Workflow {workflow.name} failed for {summary.failed} profile(s); "
                                    f"inspect history with --run-id {summary.run_id}.")
-        elif scheduled_jobs:
-            with scheduler_lock(args.state_db), ScheduleStore(args.state_db) as state:
-                async def execute(job):
-                    occurrence = datetime.fromisoformat(state.entry(job)["occurrence_at"])
-                    stop_at = state.entry(job)["stop_at"]
-                    return await run_workflow(None, [job.profile], None, job.workflow, tasks, state,
-                                              args.artifacts_dir, trace=not args.no_trace,
-                                              retry_tasks=False, attention_notifications=False, browser_for=browser_for,
-                                              run_id=state.entry(job)["run_id"], resume=True,
-                                              scheduled_at=occurrence, schedule_timezone=job.recurrence.zone.key,
-                                              scheduled_stop_at=datetime.fromisoformat(stop_at) if stop_at else None)
-
-                print(f"Watching {len(scheduled_jobs)} scheduled task(s); poll interval {args.poll_seconds:g}s.",
-                      flush=True)
-                from .telegram_bot import telegram_scheduler_bot
-                async with telegram_scheduler_bot(scheduled_jobs, state,
-                                                  profiles_dir=args.profiles_dir, config_dir=args.config_dir):
-                    failed = await run_scheduler(scheduled_jobs, execute, state,
-                                                 poll_seconds=args.poll_seconds, once=args.once, artifact_root=args.artifacts_dir)
-            if failed:
-                raise RuntimeError(f"{failed} scheduled task(s) failed; inspect workflow history for details.")
         else:
             playwright, executable = sessions.get("driver", (None, None))
             await run_profiles(playwright, profiles, executable, task, state_db=args.state_db,

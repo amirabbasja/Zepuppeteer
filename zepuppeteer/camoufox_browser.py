@@ -117,11 +117,15 @@ async def profile_options(executable: str, profile: Profile, *, route=None, manu
         "browser.sessionstore.resume_from_crash": False,
         "browser.sessionstore.resume_session_once": False,
     }
+    from .profile_runtime import download_directory
+    prefs.update({"browser.download.folderList": 2, "browser.download.useDownloadDir": True,
+                  "browser.download.dir": str(download_directory(profile)),
+                  "browser.download.lastDir": str(download_directory(profile))})
     kwargs = dict(executable_path=executable, user_data_dir=str(profile.user_data_dir),
                   headless=False, firefox_user_prefs=prefs)
     if not manual:
         kwargs.update(no_viewport=True, handle_sigint=False, handle_sigterm=False,
-                      main_world_eval=True)
+                      main_world_eval=True, accept_downloads=True, downloads_path=str(download_directory(profile)))
     # Match the desktop's keyboard conventions for ControlOrMeta shortcuts.
     kwargs["os"] = {"linux": "linux", "darwin": "macos", "win32": "windows"}[sys.platform]
     environment = browser_environment()
@@ -131,6 +135,8 @@ async def profile_options(executable: str, profile: Profile, *, route=None, manu
         # Chromium's VPN command-line flags have no effect in Firefox.
         prefs["media.peerconnection.enabled"] = False
         prefs["network.http.http3.enable"] = False
+        prefs["network.trr.mode"] = 5
+        prefs["network.dns.disablePrefetch"] = True
         if route.protocol == "v2ray":
             if manual:
                 # A native browser has no driver to apply a context proxy.

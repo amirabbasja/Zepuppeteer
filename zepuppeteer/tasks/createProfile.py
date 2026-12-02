@@ -7,6 +7,8 @@ from pathlib import Path
 from ..brave import find_brave, install_brave
 from ..models import Profile, TaskResult, task_result
 from ..profiles import load_profile
+from ..profile_runtime import profile_lock
+from ..profile_desktop import assign_desktop, assigned_display
 from ..profile_transfer import (
     atomic_write, ensure_closed, find_profile, read_state, recover_stale_browser_locks, state_bytes,
 )
@@ -157,6 +159,7 @@ async def createProfile(profile_name: str, *, profiles_dir: str | Path = "./prof
                "user_data_dir": str(profile.user_data_dir),
                "profile_directory": profile.profile_directory,
                "browser_display_name": profile.browser_display_name}
+    outputs["desktop_display"] = assigned_display(profile)
     if dry_run:
         print(json.dumps({**outputs, "executable": executable or "Brave will be installed using sudo + APT"},
                          indent=2))
@@ -173,22 +176,24 @@ async def createProfile(profile_name: str, *, profiles_dir: str | Path = "./prof
         if not executable:
             raise RuntimeError("Installation finished but Brave could not be found on PATH.")
 
-    folder = profile.manifest_path.parent
-    folder.parent.mkdir(parents=True, exist_ok=True)
-    folder.mkdir(mode=0o700, exist_ok=True)
-    if profile.manifest_path.exists():
-        print(f"Using profile configuration: {profile.manifest_path}", flush=True)
-    else:
-        with profile.manifest_path.open("x", encoding="utf-8") as stream:
-            stream.write(_MANIFEST)
-        print(f"Created profile configuration: {profile.manifest_path}", flush=True)
-    if profile.browser_display_name:
-        _initialize_named_profile(profile)
-    else:
-        profile.user_data_dir.mkdir(mode=0o700, exist_ok=True)
-    _configure_privacy(profile)
-    print("Log in to the required websites in Brave, then close the browser when finished. "
-          f"Cookies and browser data are kept in {profile.user_data_dir}.", flush=True)
-    await launch_native_profile(profile, executable)
-    print(f"Closed profile: {profile.name}. Browser data retained in {profile.user_data_dir}.", flush=True)
+    with profile_lock(profile):
+        folder = profile.manifest_path.parent
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        folder.mkdir(mode=0o700, exist_ok=True)
+        if profile.manifest_path.exists():
+            print(f"Using profile configuration: {profile.manifest_path}", flush=True)
+        else:
+            with profile.manifest_path.open("x", encoding="utf-8") as stream:
+                stream.write(_MANIFEST)
+            print(f"Created profile configuration: {profile.manifest_path}", flush=True)
+        outputs["desktop_display"] = assign_desktop(profile)
+        if profile.browser_display_name:
+            _initialize_named_profile(profile)
+        else:
+            profile.user_data_dir.mkdir(mode=0o700, exist_ok=True)
+        _configure_privacy(profile)
+        print("Log in to the required websites in Brave, then close the browser when finished. "
+              f"Cookies and browser data are kept in {profile.user_data_dir}.", flush=True)
+        await launch_native_profile(profile, executable)
+        print(f"Closed profile: {profile.name}. Browser data retained in {profile.user_data_dir}.", flush=True)
     return TaskResult(outputs=outputs, message="Manual setup session closed; browser data retained.")

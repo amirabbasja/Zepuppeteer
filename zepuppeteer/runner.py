@@ -19,6 +19,7 @@ from .models import NeedsAttention, RunSummary, SignInRequired, TaskContext, Tas
 from .notifications import deliver_sign_in_notices, notify_attention
 from .state import StateStore
 from .workflows import task_platform, workflow_backend
+from .execution_policy import ProfileInUse, execution_policy, restriction
 
 
 class _ReportedTaskError(RuntimeError):
@@ -46,6 +47,9 @@ async def _legacy_browser(playwright, profile, executable):
                                        routed_executable=browser_executable, route=route)
         context._zepuppeteer_vpn_route = route
         try:
+            if route is not None:
+                from .browser_safety import verify_browser_route
+                await verify_browser_route(profile, browser=context, route=route)
             yield context
         finally:
             await context.close()
@@ -66,6 +70,7 @@ async def run_profiles(playwright, profiles, executable, task=None, *, state_db=
         return
     name = task_name or getattr(task, "__name__", "task")
     failures = []
+    attention_failures = []
     with StateStore(state_db) as state:
         await deliver_sign_in_notices(state)
         for profile in profiles:
@@ -81,14 +86,25 @@ async def run_profiles(playwright, profiles, executable, task=None, *, state_db=
                     if result.get("sign_in_required"):
                         raise SignInRequired(result.error)
                     if not result.success:
+                        if blocked := restriction(result.error):
+                            raise blocked
+                        if result.get("needs_attention"):
+                            raise NeedsAttention(result.error)
                         raise RuntimeError(result.error)
                     print(f"Completed profile: {profile.name}", flush=True)
                 except SignInRequired as error:
                     state.require_sign_in(run_id, profile.name, "legacy", name, name, str(error))
                     await deliver_sign_in_notices(state)
                     failures.append(str(error))
+                except NeedsAttention as error:
+                    state.require_attention(run_id, profile.name, "legacy", name, name, str(error),
+                                            getattr(error, "kind", "attention"))
+                    await deliver_sign_in_notices(state)
+                    attention_failures.append(str(error))
     if failures:
         raise SignInRequired("; ".join(failures))
+    if attention_failures:
+        raise NeedsAttention("; ".join(attention_failures))
 
 
 def _component(value: str) -> str:
@@ -147,7 +163,8 @@ async def _run_task(task, ctx: TaskContext, timeout: float, wait_until_stop=Fals
             raise _WorkflowExpired(_expired_message(ctx.stop_at))
         timeout = min(timeout, remaining)
     try:
-        return await asyncio.wait_for(task(ctx), timeout=timeout)
+        from .browser_safety import run_guarded_task
+        return await asyncio.wait_for(run_guarded_task(task, ctx), timeout=timeout)
     except asyncio.TimeoutError:
         if ctx.stop_at is not None and utcnow() >= ctx.stop_at:
             if wait_until_stop:
@@ -200,7 +217,14 @@ async def _steps(browser, profile, workflow, tasks, state, run_id, directory, tr
             state.finish_step(run_id, profile.name, step.id, result.status, message=result.message)
             results[step.id] = result
             continue
-        for attempt in range(1, step.retries + 2):
+        policy = execution_policy(profile)
+        remaining = policy.max_attempts - checkpoint["attempts"]
+        if remaining <= 0:
+            message = f"Attempt limit reached for {step.id} ({policy.max_attempts})."
+            state.finish_step(run_id, profile.name, step.id, "failed", error=message)
+            errors.append(message)
+            continue
+        for attempt in range(1, min(step.retries + 1, remaining) + 1):
             attempt_number = checkpoint["attempts"] + attempt
             attempt_dir = directory / _component(step.id) / f"attempt-{attempt_number}"
             attempt_dir.mkdir(parents=True, exist_ok=True)
@@ -228,7 +252,10 @@ async def _steps(browser, profile, workflow, tasks, state, run_id, directory, tr
                 if not result.success:
                     if result.get("sign_in_required"):
                         raise SignInRequired(result.error)
-                    if result.get("needs_attention", True):
+                    blocked = restriction(result.error)
+                    if blocked is not None:
+                        raise blocked
+                    if result.get("needs_attention", False):
                         raise NeedsAttention(result.error)
                     raise _ReportedTaskError(result.error)
             except asyncio.CancelledError:
@@ -244,6 +271,10 @@ async def _steps(browser, profile, workflow, tasks, state, run_id, directory, tr
                     state.require_sign_in(run_id, profile.name, workflow.name, step.id, step.task, message)
                     await deliver_sign_in_notices(state)
                 else:
+                    blocked = restriction(message)
+                    if isinstance(error, NeedsAttention) and not isinstance(error, ProfileInUse) or blocked is not None:
+                        state.require_attention(run_id, profile.name, workflow.name, step.id, step.task,
+                                                message, blocked.kind if blocked else getattr(error, "kind", "attention"))
                     state.finish_step(run_id, profile.name, step.id, "failed", error=message)
                     if attention_notifications and isinstance(error, NeedsAttention):
                         await notify_attention(profile, task_platform(step.task), str(error))
@@ -251,13 +282,14 @@ async def _steps(browser, profile, workflow, tasks, state, run_id, directory, tr
                 await _stop_trace(browser, tracing, attempt_dir / "trace.zip")
                 if isinstance(error, SignInRequired):
                     return f"{step.id}: {message}"
-                if (not retry_tasks or attempt > step.retries
+                if (not retry_tasks or attempt >= min(step.retries + 1, remaining)
                         or isinstance(error, (NeedsAttention, _ReportedTaskError, _WorkflowExpired))):
                     errors.append(f"{step.id}: {message}")
                     break
                 print(f"[{profile.name}] Retrying {step.id}: {message}", file=sys.stderr, flush=True)
                 try:
-                    await asyncio.sleep(step.retry_delay_seconds)
+                    await asyncio.sleep(min(policy.max_retry_delay_seconds,
+                                            max(step.retry_delay_seconds, policy.retry_delay(attempt))))
                 except asyncio.CancelledError:
                     state.finish_step(run_id, profile.name, step.id, "cancelled", error="Cancelled before retry")
                     raise
@@ -273,7 +305,7 @@ async def _steps(browser, profile, workflow, tasks, state, run_id, directory, tr
 async def _profile(playwright, profile, executable, workflow, tasks, state, run_id,
                    directory, trace, retry_tasks, attention_notifications, checkpoint_on_cancel=False,
                    scheduled_at=None, schedule_timezone="UTC", scheduled_stop_at=None, workflow_resuming=False,
-                   overdue_recovery=False, browser_for=None) -> str:
+                   overdue_recovery=False, browser_for=None, retry_window_enabled=True) -> str:
     browser, status, error = None, "success", None
     network = AsyncExitStack()
     state.start_profile(run_id, profile.name)
@@ -301,14 +333,19 @@ async def _profile(playwright, profile, executable, workflow, tasks, state, run_
             browser = await launch_context(playwright, executable, profile,
                                            routed_executable=browser_executable, route=route)
         browser._zepuppeteer_vpn_route = route
+        if route is not None:
+            from .browser_safety import verify_browser_route
+            await verify_browser_route(profile, browser=browser, route=route)
         error = await _steps(browser, profile, workflow, tasks, state, run_id, directory, trace, retry_tasks,
                              attention_notifications, scheduled_at, schedule_timezone, scheduled_stop_at, workflow_resuming,
-                             checkpoint_on_cancel, overdue_recovery)
+                             checkpoint_on_cancel and retry_window_enabled, overdue_recovery)
         if error:
             status = "failed"
     except _ProfilePaused as pause:
         error = str(pause)
-        status = "failed" if state.sign_in_failure(run_id, profile.name) else "skipped"
+        failed = state.connection.execute("SELECT 1 FROM step_runs WHERE run_id=? AND profile=? AND status='failed'",
+                                          (run_id, profile.name)).fetchone()
+        status = "failed" if failed or state.sign_in_failure(run_id, profile.name) else "skipped"
         state.skip_sign_in_steps(run_id, profile.name, workflow.name, error)
         await deliver_sign_in_notices(state)
     except asyncio.CancelledError:
@@ -318,6 +355,10 @@ async def _profile(playwright, profile, executable, workflow, tasks, state, run_
     except Exception as failure:
         status, error = "failed", str(failure) if isinstance(failure, NeedsAttention) else _error_text(failure)
         state.fail_running(run_id, profile.name, error)
+        if isinstance(failure, NeedsAttention) and not isinstance(failure, ProfileInUse):
+            step = workflow.steps[0]
+            state.require_attention(run_id, profile.name, workflow.name, step.id, step.task,
+                                    error, getattr(failure, "kind", "attention"))
         if attention_notifications and isinstance(failure, NeedsAttention):
             platform = task_platform(workflow.steps[0].task) if workflow.steps else "browser"
             await notify_attention(profile, platform, str(failure))
@@ -343,7 +384,7 @@ async def _profile(playwright, profile, executable, workflow, tasks, state, run_
             except BaseException as failure:
                 if status != "cancelled":
                     status, error = "failed", f"{error + '; ' if error else ''}{label} cleanup: {_error_text(failure)}"
-        retryable = checkpoint_on_cancel and status == "failed" and scheduled_stop_at is not None
+        retryable = checkpoint_on_cancel and retry_window_enabled and status == "failed" and scheduled_stop_at is not None
         if (status != "cancelled" or not checkpoint_on_cancel) and not retryable:
             state.skip_pending(run_id, profile.name, error or "Workflow finished")
         state.finish_profile(run_id, profile.name, status, error)
@@ -357,7 +398,8 @@ async def _profile(playwright, profile, executable, workflow, tasks, state, run_
 async def run_workflow(playwright, profiles, executable, workflow, tasks, state,
                        artifact_root: str | Path = "artifacts", *, trace=True,
                        retry_tasks=True, attention_notifications=True, run_id=None, resume=False,
-                       scheduled_at=None, schedule_timezone="UTC", scheduled_stop_at=None, browser_for=None) -> RunSummary:
+                       scheduled_at=None, schedule_timezone="UTC", scheduled_stop_at=None, browser_for=None,
+                       retry_window_enabled=True) -> RunSummary:
     """One browser per profile, ordered steps, and a committed result after each step."""
     await deliver_sign_in_notices(state)
     run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid4().hex[:12]
@@ -428,7 +470,7 @@ async def run_workflow(playwright, profiles, executable, workflow, tasks, state,
             status = await _profile(playwright, profile, executable, workflow, tasks, state, run_id,
                                     directory / _component(profile.name), trace, retry_tasks,
                                     attention_notifications, resume, scheduled_at, schedule_timezone, scheduled_stop_at,
-                                    checkpoint is not None, overdue_recovery, browser_for)
+                                    checkpoint is not None, overdue_recovery, browser_for, retry_window_enabled)
             counts[status] += 1
             if status == "failed" and workflow.on_profile_failure == "stop" and not state.sign_in_failure(run_id, profile.name):
                 break
@@ -441,7 +483,7 @@ async def run_workflow(playwright, profiles, executable, workflow, tasks, state,
     status = "failed" if counts["failed"] else "success"
     if profiles and counts["skipped"] == len(profiles):
         status = "skipped"
-    retryable = resume and status == "failed" and scheduled_stop_at is not None
+    retryable = resume and retry_window_enabled and status == "failed" and scheduled_stop_at is not None
     state.finish_run(run_id, status, preserve_pending=retryable)
     summary = RunSummary(run_id, status, counts["success"], counts["failed"],
                          len(profiles) - counts["success"] - counts["failed"], directory, state.task_results(run_id),

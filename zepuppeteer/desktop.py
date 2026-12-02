@@ -216,16 +216,28 @@ class DesktopScreen:
 class DesktopBrowser:
     """Own one native process group and serialize access to the physical desktop."""
 
-    def __init__(self, process, screen, lock):
+    def __init__(self, process, screen, lock, lease=None, log=None, profile=None):
         self.process, self.screen, self.lock = process, screen, lock
         self._preserve_hover = False
+        self.lease, self.log, self.profile = lease, log, profile
+        self._safety_checking = False
+        self.io_lock = asyncio.Lock()
+        from .profile_runtime import current_runtime
+        self.runtime = current_runtime()
 
     @classmethod
     async def open(cls, executable, profile, *, routed_executable=None, route=None):
+        from .profile_runtime import browser_log, profile_lock
+        lease = profile_lock(profile)
+        lease.__enter__()
         display_name = os.environ.get("DISPLAY", "").replace("/", "_")
-        lock_path = Path(tempfile.gettempdir()) / f"zepuppeteer-desktop-{os.getuid()}-{display_name}.lock"
-        lock = lock_path.open("a")
-        screen = process = None
+        lock_path = Path("/tmp") / f"zepuppeteer-desktop-{os.getuid()}-{display_name}.lock"
+        try:
+            lock = os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "a")
+        except BaseException:
+            lease.__exit__(None, None, None)
+            raise
+        screen = process = log = None
         try:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -233,11 +245,12 @@ class DesktopBrowser:
                 raise NeedsAttention("Another human workflow is using this desktop. Run them sequentially.") from error
             screen = DesktopScreen()
             options = await profile_options(executable, profile, route=route, manual=True)
+            log = browser_log(profile)
             process = await asyncio.create_subprocess_exec(
                 *native_command(profile, routed_executable or executable, options),
                 env=options.get('env'), start_new_session=True,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-            browser = cls(process, screen, lock)
+                stdout=log, stderr=log)
+            browser = cls(process, screen, lock, lease, log, profile)
             for _ in range(60):
                 if process.returncode is not None:
                     raise NeedsAttention(f"Native Camoufox exited with status {process.returncode}.")
@@ -252,37 +265,58 @@ class DesktopBrowser:
             raise NeedsAttention("Native Camoufox did not display a window within 30 seconds.")
         except BaseException:
             if process is not None:
-                await cls(process, screen, lock).close()
+                await cls(process, screen, lock, lease, log, profile).close()
             else:
                 if screen is not None:
                     screen.close()
                 lock.close()
+                if log is not None:
+                    log.close()
+                lease.__exit__(None, None, None)
             raise
 
     async def capture(self, path):
         if self.process.returncode is not None:
             raise NeedsAttention("The owned native Camoufox session has exited.")
-        await asyncio.to_thread(self.screen.activate, self.process.pid)
-        return await asyncio.to_thread(self.screen.capture, path, preserve_hover=self._preserve_hover)
+        async with self.io_lock:
+            await asyncio.to_thread(self.screen.activate, self.process.pid)
+            return await asyncio.to_thread(self.screen.capture, path, preserve_hover=self._preserve_hover)
 
     async def act(self, action):
         if self.process.returncode is not None:
             raise NeedsAttention("The owned native Camoufox session has exited; no input was sent.")
-        await asyncio.to_thread(self.screen.activate, self.process.pid)
-        await asyncio.to_thread(self.screen.act, action)
-        self._preserve_hover = action['action'] == 'move'
+        if self.profile is not None and not self._safety_checking:
+            route = getattr(self, "_zepuppeteer_vpn_route", None)
+            if route is not None and action.get("action") in {"click", "hotkey", "type"}:
+                from .browser_safety import check_route
+                await check_route(route)
+            from .browser_safety import check_visible_restrictions
+            directory = self.runtime.temporary / "action-safety" if self.runtime else Path(tempfile.gettempdir()) / f"zep-safety-{self.process.pid}"
+            await check_visible_restrictions(self, directory)
+        async with self.io_lock:
+            if self.runtime is not None:
+                await self.runtime.limiter.wait()
+            try:
+                await asyncio.to_thread(self.screen.activate, self.process.pid)
+                await asyncio.to_thread(self.screen.act, action)
+            finally:
+                if self.runtime is not None:
+                    self.runtime.limiter.completed()
+            self._preserve_hover = action['action'] == 'move'
 
     async def clear_clipboard(self):
         if self.process.returncode is not None:
             raise NeedsAttention('The owned native Camoufox session has exited.')
-        await asyncio.to_thread(self.screen.activate, self.process.pid)
-        await asyncio.to_thread(self.screen.clear_clipboard)
+        async with self.io_lock:
+            await asyncio.to_thread(self.screen.activate, self.process.pid)
+            await asyncio.to_thread(self.screen.clear_clipboard)
 
     async def read_clipboard(self):
         if self.process.returncode is not None:
             raise NeedsAttention('The owned native Camoufox session has exited.')
-        await asyncio.to_thread(self.screen.activate, self.process.pid)
-        return await asyncio.to_thread(self.screen.read_clipboard)
+        async with self.io_lock:
+            await asyncio.to_thread(self.screen.activate, self.process.pid)
+            return await asyncio.to_thread(self.screen.read_clipboard)
 
     async def close(self):
         try:
@@ -315,5 +349,11 @@ class DesktopBrowser:
                     raise NeedsAttention('Native Camoufox processes did not finish closing.')
                 await asyncio.sleep(0.05)
         finally:
-            self.screen.close()
-            self.lock.close()
+            try:
+                self.screen.close()
+            finally:
+                self.lock.close()
+                if self.log is not None:
+                    self.log.close()
+                if self.lease is not None:
+                    self.lease.__exit__(None, None, None)

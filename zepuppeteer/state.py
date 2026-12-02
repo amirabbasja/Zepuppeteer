@@ -61,6 +61,9 @@ class StateStore:
             CREATE TABLE IF NOT EXISTS profile_sign_in_pauses (
                 profile TEXT PRIMARY KEY, reason TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS profile_attention_pauses (
+                profile TEXT PRIMARY KEY, kind TEXT NOT NULL, reason TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS sign_in_notices (
                 run_id TEXT NOT NULL, profile TEXT NOT NULL, step_id TEXT NOT NULL,
                 workflow TEXT NOT NULL, task TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL,
@@ -96,18 +99,38 @@ class StateStore:
 
     def sign_in_reason(self, profile: str) -> str | None:
         row = self.connection.execute(
-            "SELECT reason FROM profile_sign_in_pauses WHERE profile=?", (profile,)).fetchone()
+            "SELECT reason FROM profile_sign_in_pauses WHERE profile=? UNION ALL "
+            "SELECT reason FROM profile_attention_pauses WHERE profile=? LIMIT 1", (profile, profile)).fetchone()
         return row["reason"] if row else None
+
+    def pause_profile(self, profile, reason, kind="attention"):
+        with self.connection:
+            self.connection.execute("INSERT INTO profile_attention_pauses VALUES (?, ?, ?) "
+                                    "ON CONFLICT(profile) DO UPDATE SET kind=excluded.kind, reason=excluded.reason",
+                                    (profile, kind, reason))
 
     def resume_profile(self, profile: str) -> bool:
         with self.connection:
-            return self.connection.execute(
-                "DELETE FROM profile_sign_in_pauses WHERE profile=?", (profile,)).rowcount == 1
+            count = self.connection.execute("DELETE FROM profile_sign_in_pauses WHERE profile=?", (profile,)).rowcount
+            count += self.connection.execute("DELETE FROM profile_attention_pauses WHERE profile=?", (profile,)).rowcount
+            return count > 0
 
     def sign_in_failure(self, run_id: str, profile: str) -> str | None:
         row = self.connection.execute("SELECT reason FROM sign_in_notices "
-            "WHERE run_id=? AND profile=? AND kind='required'", (run_id, profile)).fetchone()
+            "WHERE run_id=? AND profile=? AND kind IN ('required', 'attention')", (run_id, profile)).fetchone()
         return row["reason"] if row else None
+
+    def require_attention(self, run_id, profile, workflow, step_id, task, reason, kind="attention"):
+        with self.connection:
+            self.connection.execute("INSERT INTO profile_attention_pauses VALUES (?, ?, ?) "
+                                    "ON CONFLICT(profile) DO UPDATE SET kind=excluded.kind, reason=excluded.reason",
+                                    (profile, kind, reason))
+            self.connection.execute("INSERT OR IGNORE INTO sign_in_notices "
+                                    "(run_id, profile, step_id, workflow, task, kind, reason) VALUES (?, ?, ?, ?, ?, 'attention', ?)",
+                                    (run_id, profile, step_id, workflow, task, reason))
+            self.connection.execute("UPDATE step_runs SET status='failed', finished_at=?, error=?, attempts=MAX(attempts,1) "
+                                    "WHERE run_id=? AND profile=? AND step_id=?", (now(), reason, run_id, profile, step_id))
+            self._skip_sign_in_steps(run_id, profile, workflow, reason)
 
     def require_sign_in(self, run_id, profile, workflow, step_id, task, reason):
         """Commit the detecting failure, profile pause, skips and messages together."""
@@ -123,16 +146,18 @@ class StateStore:
             self._skip_sign_in_steps(run_id, profile, workflow, reason)
 
     def _skip_sign_in_steps(self, run_id, profile, workflow, reason):
+        attention = self.connection.execute("SELECT 1 FROM profile_attention_pauses WHERE profile=?", (profile,)).fetchone()
+        kind = "attention_skipped" if attention else "skipped"
         # An interrupted step is eligible for replay. Skip it as well as future steps,
         # but keep successful steps and the original failed attempt in history.
         self.connection.execute("""INSERT OR IGNORE INTO sign_in_notices
             (run_id, profile, step_id, workflow, task, kind, reason)
-            SELECT run_id, profile, step_id, ?, task, 'skipped', ? FROM step_runs
+            SELECT run_id, profile, step_id, ?, task, ?, ? FROM step_runs
             WHERE run_id=? AND profile=? AND status IN ('pending', 'running', 'cancelled') ORDER BY rowid""",
-            (workflow, reason, run_id, profile))
+            (workflow, kind, reason, run_id, profile))
         self.connection.execute("""UPDATE step_runs SET status='skipped', finished_at=?, message=?, error=NULL
             WHERE run_id=? AND profile=? AND status IN ('pending', 'running', 'cancelled')""",
-            (now(), f"Skipped because sign-in is required. {reason}", run_id, profile))
+            (now(), f"Skipped because {'manual attention' if attention else 'sign-in'} is required. {reason}", run_id, profile))
 
     def skip_sign_in_steps(self, run_id, profile, workflow, reason):
         with self.connection:
@@ -143,8 +168,10 @@ class StateStore:
         with self.connection:
             return self.connection.execute("""INSERT INTO sign_in_notices
                 (run_id, profile, step_id, workflow, task, kind, reason)
-                SELECT ?, profile, ?, 'legacy', ?, 'skipped', reason
-                FROM profile_sign_in_pauses WHERE profile=?""", (run_id, task, task, profile)).rowcount == 1
+                SELECT ?, profile, ?, 'legacy', ?, kind, reason
+                FROM (SELECT profile, reason, 'skipped' AS kind FROM profile_sign_in_pauses UNION ALL
+                      SELECT profile, reason, 'attention_skipped' AS kind FROM profile_attention_pauses) WHERE profile=?""",
+                (run_id, task, task, profile)).rowcount == 1
 
     def expire_run(self, run_id: str, error: str) -> None:
         """Close only the expired occurrence; other workflows keep their checkpoints."""
@@ -264,9 +291,12 @@ def read_sign_in_pauses(path: str | Path) -> dict[str, str]:
         return {}
     db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
     try:
+        pauses = {}
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='profile_sign_in_pauses'").fetchone():
-            return dict(db.execute("SELECT profile, reason FROM profile_sign_in_pauses"))
-        return {}
+            pauses.update(db.execute("SELECT profile, reason FROM profile_sign_in_pauses"))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='profile_attention_pauses'").fetchone():
+            pauses.update(db.execute("SELECT profile, reason FROM profile_attention_pauses"))
+        return pauses
     finally:
         db.close()
 

@@ -134,6 +134,7 @@ class VPNRoute:
     _timeout: float = 15
     _authorization_task: object = None
     _authorization_error: object = None
+    verification: dict | None = None
 
     @property
     def namespace_path(self):
@@ -212,10 +213,12 @@ class VPNRoute:
         else:
             await self._start_xray(outbound)
         await self.check_connection()
+        await self.verify_safety()
         if self._sudo:
             self._authorization_task = asyncio.create_task(self._refresh_authorization())
 
     async def _start_wireguard(self, config, secrets, addresses, mtu, networks, dns):
+        self._configured_dns = tuple(map(str, dns))
         name = self.namespace
         self._config_path = f"/etc/wireguard/.zepuppeteer-{name}.conf"
         await self._change([*self._sudo, self._ip, "link", "add", name, "type", "wireguard"],
@@ -352,9 +355,95 @@ class VPNRoute:
         if any(process.returncode is not None for process in self._processes):
             raise NeedsAttention(f"Profile '{self.profile.name}': browser VPN process is no longer running.")
         if self.protocol == "wireguard":
-            return await probe._probe(self._curl, self._probe_url, self._timeout, prefix=self.prefix)
-        return await probe._probe(self._curl, probe.DEFAULT_URL, self._timeout, prefix=self.prefix,
-                                  proxy=("socks5h://127.0.0.1:1080", ""))
+            latency = await probe._probe(self._curl, self._probe_url, self._timeout, prefix=self.prefix)
+        else:
+            latency = await probe._probe(self._curl, probe.DEFAULT_URL, self._timeout, prefix=self.prefix,
+                                         proxy=("socks5h://127.0.0.1:1080", ""))
+        if self.verification is not None:
+            await self.verify_live()
+        return latency
+
+    def _trace_command(self, url, *, direct=False, version=None):
+        command = [*self.prefix, self._curl, "--disable", "--silent", "--show-error", "--fail",
+                   "--max-time", str(self._timeout), "--connect-timeout", str(self._timeout), "--proto", "=https"]
+        if self.protocol == "v2ray" and not direct:
+            command += ["--proxy", "socks5h://127.0.0.1:1080", "--noproxy", ""]
+        else:
+            command += ["--proxy", "", "--noproxy", "*"]
+        version = version or (6 if "[" in self.probe_url else 4)
+        command += ["--ipv6" if version == 6 else "--ipv4", "--url", url]
+        return command
+
+    @property
+    def probe_url(self):
+        return getattr(self, "_probe_url", probe.DEFAULT_URL)
+
+    async def _exit_ip(self, url, *, version=None):
+        _, output = await probe._command(self._trace_command(url, version=version), label="Verify VPN exit IP and DNS", timeout=self._timeout + 2)
+        match = re.search(r"^ip=([^\s]+)$", output, re.M)
+        if match is None:
+            raise NeedsAttention("The VPN verification endpoint did not report an exit IP.")
+        try:
+            address = ipaddress.ip_address(match[1])
+            allowed = self.settings.get("expected_exit_ips", [])
+            if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed):
+                raise ValueError
+            if allowed and not any(address in ipaddress.ip_network(item, strict=False) for item in allowed):
+                raise NeedsAttention("The observed VPN exit IP is outside expected_exit_ips.")
+            return str(address)
+        except ValueError:
+            raise NeedsAttention("Invalid exit IP or expected_exit_ips in VPN verification.") from None
+
+    async def _verify_routes(self):
+        _, text = await probe._command([*self._sudo, self._ip, "-n", self.namespace, "-j", "link", "show"],
+                                       label="Verify isolated VPN interfaces")
+        allowed = {"lo", self.namespace} if self.protocol == "wireguard" else {"lo"}
+        interfaces = {entry["ifname"] for entry in json.loads(text)}
+        if interfaces != allowed:
+            raise NeedsAttention("The browser namespace has unexpected network interfaces; navigation is blocked.")
+        for version in ("-4", "-6"):
+            _, text = await probe._command([*self._sudo, self._ip, "-n", self.namespace, version,
+                                           "-j", "route", "show", "table", "all"], label="Verify VPN-only routes")
+            if any(route.get("dev") not in allowed for route in json.loads(text)):
+                raise NeedsAttention("The browser namespace has a non-VPN route; navigation is blocked.")
+        if self.protocol == "wireguard" and hasattr(self, "_configured_dns"):
+            _, text = await probe._command([*self.prefix, "cat", "/etc/resolv.conf"], label="Verify namespace DNS resolver settings")
+            actual = tuple(re.findall(r"^nameserver\s+(\S+)", text, re.M))
+            if actual != self._configured_dns:
+                raise NeedsAttention("The browser namespace DNS settings do not match this profile's VPN.")
+
+    async def verify_safety(self):
+        """Verify DNS/exit routing and actively test no fallback before browser launch."""
+        await self._verify_routes()
+        exit_ip = await self._exit_ip(self.probe_url)
+        # A named HTTPS endpoint requires resolution in the same namespace (or
+        # SOCKS remote DNS), rather than merely proving connectivity to an IP.
+        dns_ip = await self._exit_ip("https://www.cloudflare.com/cdn-cgi/trace")
+        if dns_ip != exit_ip:
+            raise NeedsAttention("Numeric-IP and DNS probes used different VPN exits.")
+        interface = self.namespace if self.protocol == "wireguard" else "lo"
+        try:
+            await probe._command([*self._sudo, self._ip, "-n", self.namespace, "link", "set", "dev", interface, "down"],
+                                 label="Test VPN tunnel loss before navigation")
+            code, _ = await probe._command(self._trace_command(self.probe_url, direct=True),
+                                          label="Verify no egress when VPN is unavailable", check=False, timeout=self._timeout + 2)
+            if code == 0:
+                raise NeedsAttention("VPN-loss test found working direct egress; navigation is blocked.")
+        finally:
+            # Never leave a healthy tunnel disabled when a probe fails or is
+            # cancelled. Browser teardown still precedes namespace teardown.
+            restore = asyncio.create_task(probe._command(
+                [*self._sudo, self._ip, "-n", self.namespace, "link", "set", "dev", interface, "up"],
+                label="Restore VPN after fail-closed test"))
+            await _settle(restore)
+        await self.check_connection()
+        self.verification = {"exit_ip": exit_ip, "dns_verified": True, "fail_closed_verified": True}
+
+    async def verify_live(self):
+        await self._verify_routes()
+        observed = await self._exit_ip(self.probe_url)
+        if observed != self.verification["exit_ip"]:
+            raise NeedsAttention("The profile's VPN exit IP changed during the session; manual review is required.")
 
     async def _refresh_authorization(self):
         # Keep this session's cached sudo timestamp valid for eventual cleanup.

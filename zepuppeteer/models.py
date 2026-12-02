@@ -100,6 +100,10 @@ def normalize_task_result(value) -> TaskResult:
         if type(value["needs_attention"]) is not bool:
             raise ValueError("needs_attention must be a boolean.")
         result["needs_attention"] = value["needs_attention"]
+    if "profile_busy" in value:
+        if type(value["profile_busy"]) is not bool:
+            raise ValueError("profile_busy must be a boolean.")
+        result["profile_busy"] = value["profile_busy"]
     if "sign_in_required" in value:
         if type(value["sign_in_required"]) is not bool or (value["sign_in_required"] and success):
             raise ValueError("sign_in_required must be a boolean and can only be true for a failure.")

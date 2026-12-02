@@ -1,9 +1,9 @@
-"""Persistent, sequential execution of configured scheduled jobs."""
+"""Persistent scheduling with bounded concurrency across independent profiles."""
 
 import asyncio
 from contextlib import contextmanager
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import sqlite3
@@ -14,6 +14,8 @@ from .schedule_config import ScheduledJob, utcnow
 from .models import NeedsAttention, SignInRequired, TaskResult, normalize_task_result
 from .notifications import deliver_sign_in_notices, notify_scheduler_event
 from .state import StateStore
+from .execution_policy import ProfileInUse, execution_policy, restriction
+from .workflows import task_platform
 
 
 def _timestamp(value: datetime) -> str:
@@ -55,10 +57,37 @@ class ScheduleStore(StateStore):
             for column in ("occurrence_at", "stop_at"):
                 if column not in columns:
                     self.connection.execute(f"ALTER TABLE schedule_entries ADD COLUMN {column} TEXT")
+            if "attempts" not in columns:
+                self.connection.execute("ALTER TABLE schedule_entries ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+            if "retry_at" not in columns:
+                self.connection.execute("ALTER TABLE schedule_entries ADD COLUMN retry_at TEXT")
+            self.connection.execute("CREATE TABLE IF NOT EXISTS execution_start_limits "
+                                    "(resource TEXT PRIMARY KEY, next_start_at TEXT NOT NULL)")
 
     def entry(self, job: ScheduledJob):
         return self.connection.execute(
             "SELECT * FROM schedule_entries WHERE config=? AND profile=? AND task_id=?", job.key).fetchone()
+
+    def rate_resources(self, job):
+        policy = execution_policy(job.profile)
+        return {"profile:" + str(job.profile.user_data_dir.resolve()): policy.min_profile_interval_seconds,
+                **{"platform:" + task_platform(step.task): policy.min_platform_interval_seconds
+                   for step in job.workflow.steps if step.task != "vpnCheck"}}
+
+    def rate_wait(self, job, now):
+        waits = [0]
+        for resource in self.rate_resources(job):
+            row = self.connection.execute("SELECT next_start_at FROM execution_start_limits WHERE resource=?", (resource,)).fetchone()
+            if row:
+                waits.append((datetime.fromisoformat(row[0]) - now).total_seconds())
+        return max(waits)
+
+    def reserve_rate_start(self, job, now):
+        with self.connection:
+            for resource, seconds in self.rate_resources(job).items():
+                self.connection.execute("INSERT INTO execution_start_limits VALUES (?, ?) "
+                                        "ON CONFLICT(resource) DO UPDATE SET next_start_at=excluded.next_start_at",
+                                        (resource, _timestamp(now + timedelta(seconds=seconds))))
 
     def sync(self, job: ScheduledJob, now: datetime) -> None:
         row = self.entry(job)
@@ -69,7 +98,7 @@ class ScheduleStore(StateStore):
                     VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(config, profile, task_id) DO UPDATE SET
                         fingerprint=excluded.fingerprint, next_run_at=excluded.next_run_at,
-                        status='pending', run_id=NULL, error=NULL, occurrence_at=NULL, stop_at=NULL
+                        status='pending', run_id=NULL, error=NULL, occurrence_at=NULL, stop_at=NULL, attempts=0, retry_at=NULL
                 """, (*job.key, job.fingerprint, _timestamp(job.recurrence.next_run(now, initial=True))))
 
     def recover(self) -> None:
@@ -100,10 +129,11 @@ class ScheduleStore(StateStore):
             stop_at = _timestamp(cutoff) if cutoff is not None else None
         with self.connection:
             self.connection.execute("""UPDATE schedule_entries SET next_run_at=?, last_attempt_at=?,
-                status='running', run_id=?, error=NULL, occurrence_at=?, stop_at=?
+                status='running', run_id=?, error=NULL, occurrence_at=?, stop_at=?,
+                attempts=CASE WHEN ? THEN attempts+1 ELSE 1 END, retry_at=NULL
                 WHERE config=? AND profile=? AND task_id=?""",
                 (row["next_run_at"] if resuming else _timestamp(job.recurrence.next_run(now)),
-                 row["last_attempt_at"] if resuming else _timestamp(now), run_id, occurrence, stop_at, *job.key))
+                 row["last_attempt_at"] if resuming else _timestamp(now), run_id, occurrence, stop_at, resuming, *job.key))
             self.connection.execute("""INSERT INTO scheduled_runs
                 (config, profile, task_id, started_at, status, run_id) VALUES (?, ?, ?, ?, 'running', ?)""",
                 (*job.key, _timestamp(now), run_id))
@@ -116,7 +146,7 @@ class ScheduleStore(StateStore):
             self.connection.execute("""UPDATE scheduled_runs SET status='cancelled', finished_at=?, error='Cancelled'
                 WHERE config=? AND profile=? AND task_id=? AND status='running'""", (_timestamp(now), *job.key))
 
-    def finish_sign_in_occurrence(self, job, now, reason, artifact_root, *, detected=False):
+    def finish_sign_in_occurrence(self, job, now, reason, artifact_root, *, detected=False, attention=False):
         """Close this due occurrence and advance its timer, including after a crash."""
         run_id = self.entry(job)["run_id"]
         name, workflow = job.profile.name, job.workflow
@@ -130,7 +160,10 @@ class ScheduleStore(StateStore):
         if detected and not self.sign_in_failure(run_id, name):
             # Direct task executors can report sign-in without using the workflow runner.
             step = workflow.steps[0]
-            self.require_sign_in(run_id, name, workflow.name, step.id, step.task, reason)
+            if attention:
+                self.require_attention(run_id, name, workflow.name, step.id, step.task, reason)
+            else:
+                self.require_sign_in(run_id, name, workflow.name, step.id, step.task, reason)
         self.skip_sign_in_steps(run_id, name, workflow.name, reason)
         failed = self.connection.execute("SELECT 1 FROM step_runs WHERE run_id=? AND status='failed' LIMIT 1",
                                          (run_id,)).fetchone()
@@ -144,9 +177,10 @@ class ScheduleStore(StateStore):
     def retry(self, job: ScheduledJob, now: datetime, error: str) -> None:
         row = self.entry(job)
         run_id = row["run_id"]
+        retry_at = now + timedelta(seconds=execution_policy(job.profile).retry_delay(row["attempts"]))
         with self.connection:
-            self.connection.execute("UPDATE schedule_entries SET status='interrupted', error=? "
-                                    "WHERE config=? AND profile=? AND task_id=?", (error, *job.key))
+            self.connection.execute("UPDATE schedule_entries SET status='interrupted', error=?, retry_at=? "
+                                    "WHERE config=? AND profile=? AND task_id=?", (error, _timestamp(retry_at), *job.key))
             self.connection.execute("UPDATE scheduled_runs SET status='retrying', finished_at=?, error=? "
                                     "WHERE config=? AND profile=? AND task_id=? AND status='running'",
                                     (_timestamp(now), error, *job.key))
@@ -155,6 +189,15 @@ class ScheduleStore(StateStore):
                                     "WHERE run_id=? AND status='failed'", (run_id,))
             self.connection.execute("UPDATE step_runs SET status='pending', finished_at=NULL, error=NULL "
                                     "WHERE run_id=? AND status='failed'", (run_id,))
+
+    def defer_busy(self, job, now, reason):
+        with self.connection:
+            self.connection.execute("UPDATE schedule_entries SET status='interrupted', error=?, retry_at=?, "
+                                    "attempts=MAX(0, attempts-1) WHERE config=? AND profile=? AND task_id=?",
+                                    (reason, _timestamp(now + timedelta(seconds=5)), *job.key))
+            self.connection.execute("UPDATE scheduled_runs SET status='deferred', finished_at=?, error=? "
+                                    "WHERE config=? AND profile=? AND task_id=? AND status='running'",
+                                    (_timestamp(now), reason, *job.key))
 
     def _queue_notice(self, job, occurrence, error):
         key = (*job.key, occurrence)
@@ -288,108 +331,213 @@ async def _deliver_pending_notices(state, jobs):
                                          "AND task_id=? AND occurrence_at=?", (*key, row["occurrence_at"]))
 
 
+async def _run_scheduled_job(job, execute, state, suspended_tasks, clock, artifact_root, notices):
+    """Run one claimed profile occurrence, preserving retries and checkpoints."""
+    failures = 0
+    pause = state.sign_in_reason(job.profile.name)
+    blocked = next((suspended_tasks[(job.profile.name, step.task)] for step in job.workflow.steps
+                    if (job.profile.name, step.task) in suspended_tasks), None)
+    if blocked is not None and not pause:
+        state.suspend(job, blocked)
+        return failures
+    now = clock()
+    row = state.entry(job)
+    state.start(job, now)
+    active = state.entry(job)
+    stop_at = datetime.fromisoformat(active["stop_at"]) if active["stop_at"] else None
+    saved_run = state.connection.execute("SELECT status FROM runs WHERE id=?", (active["run_id"],)).fetchone()
+    completed = saved_run is not None and saved_run["status"] in ("success", "skipped")
+    sign_in_failure = state.sign_in_failure(active["run_id"], job.profile.name)
+    if sign_in_failure or pause:
+        status = state.finish_sign_in_occurrence(job, now, sign_in_failure or pause, artifact_root)
+        failures += status == "failed"
+        await deliver_sign_in_notices(state)
+        return failures
+    expired = stop_at is not None and now >= stop_at and not completed
+    overdue_recovery = expired
+    if overdue_recovery:
+        state.queue_notice(job, f"Workflow {job.workflow.name!r} could not finalize properly before "
+                           f"stop_time {stop_at.isoformat()}; the cutoff had passed when recovery began.")
+        await notices()
+    print(f"[{job.profile.name}] Scheduled task: {job.id}", flush=True)
+    if job.telegram_updates.task_start and not expired:
+        await notify_scheduler_event(job.profile, job.id, "task_start")
+    try:
+        summary = await execute(job)
+        result, run_id, failed_tasks = _execution_result(summary, job)
+        run_id = run_id or active["run_id"]
+    except asyncio.CancelledError:
+        state.interrupt(job, clock())
+        raise
+    except Exception as error:
+        message = ((str(error) or type(error).__name__) if isinstance(error, NeedsAttention)
+                   else f"{type(error).__name__}: {error}")
+        result, run_id, failed_tasks = TaskResult(success=False, error=message), None, set()
+        if isinstance(error, SignInRequired):
+            result["sign_in_required"] = True
+        result["needs_attention"] = isinstance(error, NeedsAttention) and not isinstance(error, ProfileInUse)
+        result["profile_busy"] = isinstance(error, ProfileInUse)
+    if result.get("profile_busy"):
+        state.defer_busy(job, clock(), result.error)
+        return 0
+    blocked = restriction(result.error) if not result.success else None
+    if result.get("needs_attention") or blocked is not None:
+        state.pause_profile(job.profile.name, result.error, blocked.kind if blocked else "attention")
+        state.finish_sign_in_occurrence(job, clock(), result.error, artifact_root, detected=True, attention=True)
+        await deliver_sign_in_notices(state)
+        if job.telegram_updates.task_errors:
+            await notify_scheduler_event(job.profile, job.id, "task_errors", success=False, error=result.error)
+        if job.telegram_updates.Task_finish:
+            await notify_scheduler_event(job.profile, job.id, "Task_finish", success=False, error=result.error)
+        return 1
+    sign_in_failure = state.sign_in_failure(active["run_id"], job.profile.name)
+    if sign_in_failure or result.get("sign_in_required"):
+        state.finish_sign_in_occurrence(job, clock(), sign_in_failure or result.error, artifact_root,
+                                        detected=True)
+        failures += 1
+        await deliver_sign_in_notices(state)
+        return failures
+    expired = expired or result.get("unfinished", False)
+    if (not result.success and not expired and stop_at is not None
+            and state.sign_in_reason(job.profile.name) is None
+            and active["attempts"] < execution_policy(job.profile).max_attempts):
+        failures += 1
+        state.retry(job, clock(), result.error)
+        print(f"[{job.profile.name}] {job.id}: retrying before stop_time {stop_at.isoformat()}: {result.error}",
+              file=sys.stderr, flush=True)
+        if job.telegram_updates.task_errors and row["error"] != result.error:
+            await notify_scheduler_event(job.profile, job.id, "task_errors", success=False, error=result.error)
+        return failures
+    if expired:
+        cutoff = stop_at.isoformat() if stop_at is not None else "the configured cutoff"
+        reason = f"Workflow {job.workflow.name!r} could not finalize properly: stop_time {cutoff} has passed."
+        if result.error and reason not in result.error:
+            reason += f" {result.error}"
+        if not overdue_recovery or not result.success:
+            result = TaskResult(success=False, error=reason)
+    status = ("completed_late" if overdue_recovery and result.success
+              else "unfinished" if expired else result.status)
+    state.finish(job, clock(), status, run_id=run_id, error=result.error or None,
+                 notice=reason if expired else None)
+    print(json.dumps({"profile": job.profile.name, "task": job.id,
+                      "result": {"success": result.success, "error": result.error}}), flush=True)
+    if expired:
+        if not result.success:
+            failures += 1
+        await notices()
+    elif not result.success:
+        failures += 1
+        state.suspend(job, result.error)
+        for task in failed_tasks or {step.task for step in job.workflow.steps}:
+            suspended_tasks[(job.profile.name, task)] = result.error
+        print(f"[{job.profile.name}] {job.id}: {result.error} "
+              "(suspended until scheduler restart)", file=sys.stderr, flush=True)
+        if job.telegram_updates.task_errors:
+            await notify_scheduler_event(job.profile, job.id, "task_errors", success=False, error=result.error)
+    if job.telegram_updates.Task_finish:
+        await notify_scheduler_event(job.profile, job.id, "Task_finish",
+                                     success=result.success, error=result.error)
+    return failures
+
+
 async def run_scheduler(jobs, execute, state: ScheduleStore, *, poll_seconds=30, once=False, clock=utcnow,
-                        artifact_root="artifacts") -> int:
-    """Run each due job once per scan; a failure never prevents another job from running."""
+                        artifact_root="artifacts", max_concurrent=2) -> int:
+    """Run independent profiles concurrently, with one active job per profile.
+
+    One-shot mode drains the jobs due at startup, each at most once. Continuous
+    mode keeps scanning while jobs run, and never retries a job twice per scan.
+    """
+    if type(max_concurrent) is not int or max_concurrent < 1:
+        raise ValueError("max_concurrent must be a positive integer.")
+    if not jobs:
+        return 0
     state.recover()
     for job in jobs:
         state.sync(job, clock())
-    # Finish interrupted work before starting other due occurrences.
     jobs = sorted(jobs, key=lambda job: state.entry(job)["status"] not in ("interrupted", "cancelled"))
+    def due(job):
+        row = state.entry(job)
+        if row["retry_at"] and datetime.fromisoformat(row["retry_at"]) > clock():
+            return False
+        return (row["status"] in ("interrupted", "cancelled")
+                or datetime.fromisoformat(row["next_run_at"]) <= clock())
+    once_due = {job.key for job in jobs if due(job)} if once else None
     suspended_tasks = {}
+    active, held, attempted = {}, set(), set()
     failures = 0
-    while True:
-        await deliver_sign_in_notices(state)
-        await _deliver_pending_notices(state, jobs)
-        for job in jobs:
-            pause = state.sign_in_reason(job.profile.name)
-            blocked = next((suspended_tasks[(job.profile.name, step.task)] for step in job.workflow.steps
-                            if (job.profile.name, step.task) in suspended_tasks), None)
-            if blocked is not None and not pause:
-                state.suspend(job, blocked)
-                continue
-            now = clock()
-            row = state.entry(job)
-            if row["status"] not in ("interrupted", "cancelled") and datetime.fromisoformat(row["next_run_at"]) > now:
-                continue
-            state.start(job, now)
-            active = state.entry(job)
-            stop_at = datetime.fromisoformat(active["stop_at"]) if active["stop_at"] else None
-            saved_run = state.connection.execute("SELECT status FROM runs WHERE id=?", (active["run_id"],)).fetchone()
-            completed = saved_run is not None and saved_run["status"] in ("success", "skipped")
-            sign_in_failure = state.sign_in_failure(active["run_id"], job.profile.name)
-            if sign_in_failure or pause:
-                status = state.finish_sign_in_occurrence(job, now, sign_in_failure or pause, artifact_root)
-                failures += status == "failed"
-                await deliver_sign_in_notices(state)
-                continue
-            expired = stop_at is not None and now >= stop_at and not completed
-            overdue_recovery = expired
-            if overdue_recovery:
-                state.queue_notice(job, f"Workflow {job.workflow.name!r} could not finalize properly before "
-                                   f"stop_time {stop_at.isoformat()}; the cutoff had passed when recovery began.")
-                await _deliver_pending_notices(state, jobs)
-            print(f"[{job.profile.name}] Scheduled task: {job.id}", flush=True)
-            if job.telegram_updates.task_start and not expired:
-                await notify_scheduler_event(job.profile, job.id, "task_start")
-            try:
-                summary = await execute(job)
-                result, run_id, failed_tasks = _execution_result(summary, job)
-                run_id = run_id or active["run_id"]
-            except asyncio.CancelledError:
+    loop = asyncio.get_running_loop()
+    next_poll = loop.time() + poll_seconds
+    notice_lock = asyncio.Lock()
+
+    async def notices():
+        # Several finishing jobs can queue notices at once; send each once.
+        async with notice_lock:
+            await _deliver_pending_notices(state, jobs)
+
+    async def run_job(job):
+        try:
+            return await _run_scheduled_job(job, execute, state, suspended_tasks, clock, artifact_root, notices)
+        except asyncio.CancelledError:
+            if state.entry(job)["status"] == "running":
                 state.interrupt(job, clock())
-                raise
-            except Exception as error:
-                message = ((str(error) or type(error).__name__) if isinstance(error, NeedsAttention)
-                           else f"{type(error).__name__}: {error}")
-                result, run_id, failed_tasks = TaskResult(success=False, error=message), None, set()
-                if isinstance(error, SignInRequired):
-                    result["sign_in_required"] = True
-            sign_in_failure = state.sign_in_failure(active["run_id"], job.profile.name)
-            if sign_in_failure or result.get("sign_in_required"):
-                state.finish_sign_in_occurrence(job, clock(), sign_in_failure or result.error, artifact_root,
-                                                detected=True)
-                failures += 1
-                await deliver_sign_in_notices(state)
-                continue
-            expired = expired or result.get("unfinished", False)
-            if not result.success and not expired and stop_at is not None:
-                failures += 1
-                state.retry(job, clock(), result.error)
-                print(f"[{job.profile.name}] {job.id}: retrying before stop_time {stop_at.isoformat()}: {result.error}",
-                      file=sys.stderr, flush=True)
-                if job.telegram_updates.task_errors and row["error"] != result.error:
-                    await notify_scheduler_event(job.profile, job.id, "task_errors", success=False, error=result.error)
-                continue
-            if expired:
-                cutoff = stop_at.isoformat() if stop_at is not None else "the configured cutoff"
-                reason = f"Workflow {job.workflow.name!r} could not finalize properly: stop_time {cutoff} has passed."
-                if result.error and reason not in result.error:
-                    reason += f" {result.error}"
-                if not overdue_recovery or not result.success:
-                    result = TaskResult(success=False, error=reason)
-            status = ("completed_late" if overdue_recovery and result.success
-                      else "unfinished" if expired else result.status)
-            state.finish(job, clock(), status, run_id=run_id, error=result.error or None,
-                         notice=reason if expired else None)
-            print(json.dumps({"profile": job.profile.name, "task": job.id,
-                              "result": {"success": result.success, "error": result.error}}), flush=True)
-            if expired:
-                if not result.success:
-                    failures += 1
-                await _deliver_pending_notices(state, jobs)
-            elif not result.success:
-                failures += 1
-                state.suspend(job, result.error)
-                for task in failed_tasks or {step.task for step in job.workflow.steps}:
-                    suspended_tasks[(job.profile.name, task)] = result.error
-                print(f"[{job.profile.name}] {job.id}: {result.error} "
-                      "(suspended until scheduler restart)", file=sys.stderr, flush=True)
-                if job.telegram_updates.task_errors:
-                    await notify_scheduler_event(job.profile, job.id, "task_errors", success=False, error=result.error)
-            if job.telegram_updates.Task_finish:
-                await notify_scheduler_event(job.profile, job.id, "Task_finish",
-                                             success=result.success, error=result.error)
-        if once:
-            return failures
-        await asyncio.sleep(poll_seconds)
+            raise
+
+    try:
+        while True:
+            for task in list(active):
+                if task.done():
+                    _, resources = active.pop(task)
+                    held.difference_update(resources)
+                    failures += task.result()
+            await deliver_sign_in_notices(state)
+            await notices()
+            rate_waits = []
+            for job in jobs:
+                if len(active) >= max_concurrent:
+                    break
+                resources = {("profile", job.profile.name), ("browser_data", str(job.profile.user_data_dir.resolve()))}
+                if job.key in attempted or held.intersection(resources):
+                    continue
+                if (once_due is not None and job.key not in once_due) or not due(job):
+                    continue
+                wait = state.rate_wait(job, clock())
+                if wait > 0:
+                    rate_waits.append(wait)
+                    continue
+                attempted.add(job.key)
+                held.update(resources)
+                state.reserve_rate_start(job, clock())
+                task = asyncio.create_task(run_job(job), name=f"schedule:{job.profile.name}:{job.id}")
+                active[task] = job, resources
+            if active:
+                timeout = (min(rate_waits) if rate_waits else None) if once else min([max(0, next_poll - loop.time()), *rate_waits])
+                await asyncio.wait(active, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+                if not once and loop.time() >= next_poll:
+                    attempted = {job.key for job, _ in active.values()}
+                    next_poll = loop.time() + poll_seconds
+            elif once:
+                if rate_waits:
+                    await asyncio.sleep(min(rate_waits))
+                    continue
+                return failures
+            else:
+                await asyncio.sleep(min([poll_seconds, *rate_waits]))
+                attempted.clear()
+                next_poll = loop.time() + poll_seconds
+    finally:
+        for task in active:
+            if not task.done():
+                task.cancel()
+        # Keep SQLite and the scheduler lock open until every worker has closed
+        # its browser, VPN and desktop and recorded its cancellation.
+        if active:
+            cleanup = asyncio.gather(*active, return_exceptions=True)
+            cancelled = False
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+            cleanup.result()
+            if cancelled:
+                raise asyncio.CancelledError

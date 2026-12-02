@@ -87,6 +87,10 @@ async def deliver_sign_in_notices(state) -> None:
         if not claimed.rowcount:
             continue
         title = "Task skipped because sign-in is required" if row["kind"] == "skipped" else "Profile paused for sign-in"
+        if row["kind"] == "attention_skipped":
+            title = "Task skipped because manual attention is required"
+        elif row["kind"] == "attention":
+            title = "Profile paused for manual attention"
         message = (f"{title}\nProfile: {row['profile']}\nWorkflow: {row['workflow']}\n"
                    f"Step: {row['step_id']}\nTask: {row['task']}\nRun: {row['run_id']}\nReason: {row['reason']}")
         delivered = await _notify(row["profile"], message)

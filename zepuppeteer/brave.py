@@ -121,6 +121,14 @@ def browser_environment() -> dict[str, str] | None:
 
 @asynccontextmanager
 async def profile_network(profile: Profile, executable: str, *, platforms=None, browser_args=None):
+    from .profile_runtime import profile_lock
+    with profile_lock(profile):
+        async with _profile_network_locked(profile, executable, platforms=platforms, browser_args=browser_args) as network:
+            yield network
+
+
+@asynccontextmanager
+async def _profile_network_locked(profile: Profile, executable: str, *, platforms=None, browser_args=None):
     """Keep a profile's VPN and namespace alive for its whole browser session."""
     from .vpn import browser_vpn, vpn_required
     from .vpn_browser import vpn_executable
