@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -18,6 +19,9 @@ class VPNVerificationTests(unittest.IsolatedAsyncioTestCase):
         self.route._ip, self.route._curl = "/ip", "/curl"
         self.route.prefix = ["in-vpn"]
         self.route._probe_url = "https://1.1.1.1/cdn-cgi/trace"
+        self.route._wireguard_addresses = ("10.0.0.2/32", "fd00::2/128")
+        self.route._wireguard_mtu = 1420
+        self.route._wireguard_networks = (ipaddress.ip_network("0.0.0.0/0"), ipaddress.ip_network("::/0"))
         self.interfaces = '[{"ifname":"lo"},{"ifname":"' + self.route.namespace + '"}]'
         self.numeric = self.named = "203.0.113.10"
         self.direct_code = 7
@@ -36,7 +40,34 @@ class VPNVerificationTests(unittest.IsolatedAsyncioTestCase):
             return 0, ""
 
         self.command = self.enterContext(patch("zepuppeteer.vpn.probe._command", side_effect=command))
-        self.enterContext(patch("zepuppeteer.vpn.probe._probe", AsyncMock(return_value=20)))
+        self.probe = self.enterContext(patch("zepuppeteer.vpn.probe._probe", AsyncMock(return_value=20)))
+
+    async def test_interface_loss_restores_routes_and_ipv6_address_before_connectivity_check(self):
+        addresses = set(self.route._wireguard_addresses)
+        networks = {str(network) for network in self.route._wireguard_networks}
+        original = self.command.side_effect
+
+        async def command(args, **kwargs):
+            if kwargs["label"] == "Test VPN tunnel loss before navigation":
+                networks.clear()
+                addresses.discard("fd00::2/128")
+            elif "address" in args and "replace" in args:
+                addresses.add(args[args.index("replace") + 1])
+            elif "route" in args and "replace" in args:
+                networks.add(args[args.index("replace") + 1])
+            return await original(args, **kwargs)
+
+        async def probe(*args, **kwargs):
+            if not networks or "fd00::2/128" not in addresses:
+                raise RuntimeError("HTTPS probe through VPN failed (exit 7).")
+            return 20
+
+        self.command.side_effect = command
+        self.probe.side_effect = probe
+        await self.route.verify_safety()
+        self.assertEqual(networks, {"0.0.0.0/0", "::/0"})
+        self.assertEqual(addresses, set(self.route._wireguard_addresses))
+        self.assertTrue(self.route.verification["fail_closed_verified"])
 
     async def test_checks_dns_exit_and_actual_tunnel_loss_then_restores(self):
         await self.route.verify_safety()
@@ -59,7 +90,11 @@ class VPNVerificationTests(unittest.IsolatedAsyncioTestCase):
         self.direct_code = 0
         with self.assertRaisesRegex(NeedsAttention, "working direct egress"):
             await self.route.verify_safety()
-        self.assertEqual(self.commands[-1][0][-1], "up")
+        self.assertTrue(any(args[-1:] == ["up"] for args, _ in self.commands))
+        restored = {args[args.index("replace") + 1] for args, _ in self.commands
+                    if "route" in args and "replace" in args}
+        self.assertEqual(restored, {"0.0.0.0/0", "::/0"})
+        self.assertIsNone(self.route.verification)
 
     async def test_exit_allowlist_and_live_exit_change_are_enforced(self):
         self.route.settings["expected_exit_ips"] = ["198.51.100.0/24"]
@@ -90,7 +125,24 @@ class VPNVerificationTests(unittest.IsolatedAsyncioTestCase):
         self.command.side_effect = command
         with self.assertRaises(asyncio.CancelledError):
             await self.route.verify_safety()
-        self.assertEqual(self.commands[-1][0][-1], "up")
+        restored = {args[args.index("replace") + 1] for args, _ in self.commands
+                    if "route" in args and "replace" in args}
+        self.assertEqual(restored, {"0.0.0.0/0", "::/0"})
+        self.assertIsNone(self.route.verification)
+
+    async def test_route_restoration_failure_blocks_connectivity_verification(self):
+        original = self.command.side_effect
+
+        async def command(args, **kwargs):
+            if "route" in args and "replace" in args:
+                raise RuntimeError("Cannot restore VPN route")
+            return await original(args, **kwargs)
+
+        self.command.side_effect = command
+        with self.assertRaisesRegex(RuntimeError, "Cannot restore VPN route"):
+            await self.route.verify_safety()
+        self.probe.assert_not_awaited()
+        self.assertIsNone(self.route.verification)
 
     async def test_changed_namespace_dns_resolvers_are_rejected(self):
         self.route._configured_dns = ("1.1.1.1",)

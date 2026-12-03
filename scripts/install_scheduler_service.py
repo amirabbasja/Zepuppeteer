@@ -12,6 +12,7 @@ import time
 
 
 DESKTOP_VARIABLES = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+SERVICE_VARIABLES = (*DESKTOP_VARIABLES, "XDG_CACHE_HOME", "CAMOUFOX_EXECUTABLE_PATH")
 
 
 def _quote(value: str | Path) -> str:
@@ -21,21 +22,23 @@ def _quote(value: str | Path) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
 
 
-def render_service(repo: Path, schedule: Path, user: str, *, user_service=False) -> str:
+def render_service(repo: Path, schedule: Path, user: str, *, user_service=False, scheduler="session_scheduler") -> str:
+    if scheduler not in ("session_scheduler", "auto_scheduler"):
+        raise ValueError("scheduler must be session_scheduler or auto_scheduler.")
     account = pwd.getpwnam(user)
-    command = [repo / ".venv/bin/python", "-m", "zepuppeteer", "schedule", "--schedule", schedule,
+    command = [repo / ".venv/bin/python", "-m", "zepuppeteer", scheduler, "--schedule", schedule,
                "--no-install", "--no-trace"]
     user_line = "" if user_service else f"User={account.pw_name}\n"
     network = "" if user_service else "Wants=network-online.target\nAfter=network-online.target\n"
     target = "default.target" if user_service else "multi-user.target"
     desktop_environment = "".join(
         f"Environment={_quote(f'{key}={os.environ[key]}')}\n"
-        for key in DESKTOP_VARIABLES
+        for key in SERVICE_VARIABLES
         if os.environ.get(key)
     )
     return f"""# Managed by Zepuppeteer scripts/install_scheduler_service.py
 [Unit]
-Description=Zepuppeteer persistent scheduler
+Description=Zepuppeteer {scheduler}
 {network}StartLimitIntervalSec=0
 
 [Service]
@@ -54,7 +57,7 @@ WantedBy={target}
 """
 
 
-def install_studio_startup_hook(repo: Path, schedule: Path, account, name: str) -> None:
+def install_studio_startup_hook(repo: Path, schedule: Path, account, name: str, *, scheduler="session_scheduler") -> None:
     """Restore the user service on Studio boots that rebuild system-owned files."""
     hook = Path(account.pw_dir) / ".lightning_studio/on_start.sh"
     if not hook.parent.is_dir():
@@ -62,10 +65,10 @@ def install_studio_startup_hook(repo: Path, schedule: Path, account, name: str) 
     original = hook.read_text(encoding="utf-8") if hook.exists() else "#!/bin/bash\n"
     begin = f"# BEGIN Zepuppeteer scheduler {name}"
     end = f"# END Zepuppeteer scheduler {name}"
-    environment = [f"{key}={os.environ[key]}" for key in DESKTOP_VARIABLES if os.environ.get(key)]
+    environment = [f"{key}={os.environ[key]}" for key in SERVICE_VARIABLES if os.environ.get(key)]
     command = shlex.join(["env", *environment, str(repo / ".venv/bin/python"), str(repo / "scripts/install_scheduler_service.py"),
                           "--repo-dir", str(repo), "--schedule", str(schedule), "--user", account.pw_name,
-                          "--name", name, "--user-service", "--install", "--start-only"])
+                          "--name", name, "--scheduler", scheduler, "--user-service", "--install", "--start-only"])
     enabled_link = Path(account.pw_dir) / ".config/systemd/user/default.target.wants" / name
     block = (f"{begin}\n"
              f"if [ -L {shlex.quote(str(enabled_link))} ]; then\n"
@@ -98,16 +101,18 @@ def install_studio_startup_hook(repo: Path, schedule: Path, account, name: str) 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--schedule", required=True, type=Path)
+    parser.add_argument("--scheduler", choices=["session_scheduler", "auto_scheduler"], default="session_scheduler")
     parser.add_argument("--repo-dir", type=Path, default=Path(__file__).resolve().parent.parent)
     default_user = ((os.environ.get("SUDO_USER") if os.geteuid() == 0 else None)
                     or pwd.getpwuid(os.getuid()).pw_name)
     parser.add_argument("--user", default=default_user)
-    parser.add_argument("--name", default="zepuppeteer-scheduler.service")
+    parser.add_argument("--name", help="Service filename (default: zepuppeteer-<scheduler>.service)")
     parser.add_argument("--output", type=Path, help="Write the rendered unit to this file instead of stdout")
     parser.add_argument("--user-service", action="store_true", help="Install a user service with boot-time lingering")
     parser.add_argument("--install", action="store_true", help="Initialize the app database, enable at boot, and start the service")
     parser.add_argument("--start-only", action="store_true", help="Start the service without restarting an active one")
     args = parser.parse_args(argv)
+    args.name = args.name or f"zepuppeteer-{args.scheduler.replace('_', '-')}.service"
     if not re.fullmatch(r"[A-Za-z0-9_-]+\.service", args.name):
         parser.error("--name must be a simple .service filename.")
     repo, schedule = args.repo_dir.expanduser().resolve(), args.schedule.expanduser().resolve()
@@ -117,7 +122,7 @@ def main(argv=None) -> None:
         parser.error("Installation needs root; run this command with sudo and --user YOUR_USERNAME.")
     if args.install and args.user_service and pwd.getpwnam(args.user).pw_uid != os.getuid():
         parser.error("Run --user-service as the account that will own the scheduler.")
-    unit = render_service(repo, schedule, args.user, user_service=args.user_service)
+    unit = render_service(repo, schedule, args.user, user_service=args.user_service, scheduler=args.scheduler)
     if args.output:
         args.output.write_text(unit, encoding="utf-8")
     elif not args.install:
@@ -156,7 +161,7 @@ def main(argv=None) -> None:
         subprocess.run([*control, "enable", args.name], check=True, env=env)
         subprocess.run([*control, "start" if args.start_only else "restart", args.name], check=True, env=env)
         if args.user_service:
-            install_studio_startup_hook(repo, schedule, pwd.getpwnam(args.user), args.name)
+            install_studio_startup_hook(repo, schedule, pwd.getpwnam(args.user), args.name, scheduler=args.scheduler)
         print(f"Installed and enabled {args.name}; schedule: {schedule}")
 
 

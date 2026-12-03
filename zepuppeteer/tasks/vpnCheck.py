@@ -236,7 +236,7 @@ def _outbound(link):
 
 
 async def _probe(curl, url, timeout, *, prefix=(), proxy=None):
-    command = [*prefix, curl, "--disable", "--silent", "--fail", "--output", os.devnull,
+    command = [*prefix, curl, "--disable", "--silent", "--show-error", "--fail", "--output", os.devnull,
                "--max-time", str(timeout), "--connect-timeout", str(timeout),
                "--proto", "=https", "--write-out", "%{time_total}"]
     # --disable ignores ~/.curlrc; explicit proxy settings prevent environment bypass.
@@ -245,7 +245,9 @@ async def _probe(curl, url, timeout, *, prefix=(), proxy=None):
         command += ["--proxy", address, "--proxy-user", credentials, "--noproxy", ""]
     else:
         command += ["--proxy", "", "--noproxy", "*"]
-    _, output = await _command([*command, "--url", url], label="HTTPS probe through VPN", timeout=timeout + 2)
+    secrets = (proxy[1], proxy[1].partition(":")[2]) if proxy else ()
+    _, output = await _command([*command, "--url", url], label="HTTPS probe through VPN",
+                               timeout=timeout + 2, redact=secrets)
     try:
         latency = float(output) * 1000
         if not math.isfinite(latency) or latency < 0:

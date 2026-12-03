@@ -43,8 +43,8 @@ class ProfileSelectionTests(unittest.TestCase):
         database = self.root / "runs.sqlite"
         with StateStore(database) as state:
             state.require_sign_in("original", "one", "colab_driver", "start", "colab_driver.start_runtime", "Signed out")
-        send = self.enterContext(patch("zepuppeteer.notifications._notify", AsyncMock(return_value=True)))
-        self.enterContext(patch("zepuppeteer.telegram_bot._telegram_credentials", return_value=("", "")))
+        send = self.enterContext(patch("zepuppeteer.telegram.notifications._notify", AsyncMock(return_value=True)))
+        self.enterContext(patch("zepuppeteer.telegram.bot._telegram_credentials", return_value=("", "")))
         setup = self.enterContext(patch("zepuppeteer.cli._browser_session", AsyncMock(side_effect=AssertionError("setup"))))
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             for workflow in ("colab_driver", "colab_human"):

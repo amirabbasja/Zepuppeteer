@@ -10,10 +10,10 @@ import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from .models import Profile
+from ..models import Profile
 
 
-ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
+ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 
 
 def _telegram_credentials() -> tuple[str, str]:
@@ -71,6 +71,43 @@ async def notify_scheduler_event(profile: Profile, task: str, event: str, *, suc
     if error:
         message += f"\nError: {error}"
     return await _notify(profile.name, message)
+
+
+async def notify_daily_schedule(message: str) -> bool:
+    """Send one already-sized part of a readable daily schedule."""
+    return await _notify("auto_scheduler", message)
+
+
+def message_chunks(text, limit=3500):
+    """Split Telegram text by UTF-16 units without dropping content."""
+    chunk, size = [], 0
+    for char in text:
+        units = len(char.encode("utf-16-le")) // 2
+        if size + units > limit:
+            yield "".join(chunk)
+            chunk, size = [], 0
+        chunk.append(char)
+        size += units
+    if chunk:
+        yield "".join(chunk)
+
+
+async def warn_scheduler_pauses(jobs, pauses, *, scheduler):
+    """Report each selected paused profile once at startup, keeping its pause."""
+    profiles = {job.profile.name: job.profile for job in jobs}
+    paused = [(profiles[name], pauses[name]) for name in sorted(profiles) if name in pauses]
+    if not paused:
+        return
+    lines = [f"WARNING: {scheduler} started with {len(paused)} paused profile(s)."]
+    for profile, reason in paused:
+        lines.extend([f"Profile: {_profile_name(profile)}", f"Reason: {reason}"])
+    lines.extend(["Scheduled tasks for these profiles will be skipped until their pauses are cleared.",
+                  "After resolving each issue, run: ./zep resume-profile PROFILE"])
+    message = "\n".join(lines)
+    print(message, file=sys.stderr, flush=True)
+    for chunk in message_chunks(message):
+        if not await _notify(scheduler, chunk):
+            break
 
 
 async def deliver_sign_in_notices(state) -> None:

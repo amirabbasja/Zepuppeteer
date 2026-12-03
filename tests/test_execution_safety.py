@@ -102,7 +102,7 @@ class DurableExecutionTests(unittest.IsolatedAsyncioTestCase):
                                 Recurrence("daily", ZoneInfo("UTC"), time(12), stop_time=time(13)),
                                 Workflow("work", (Step("work", "portal.work"),)))
         self.enterContext(patch("zepuppeteer.scheduler.notify_scheduler_event", AsyncMock(return_value=True)))
-        self.enterContext(patch("zepuppeteer.notifications._notify", AsyncMock(return_value=True)))
+        self.enterContext(patch("zepuppeteer.telegram.notifications._notify", AsyncMock(return_value=True)))
 
     async def test_retry_attempt_limit_and_backoff_survive_restarts(self):
         execute = AsyncMock(return_value=TaskResult(success=False, error="temporary network failure"))

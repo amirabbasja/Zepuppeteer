@@ -56,6 +56,19 @@ class AppDatabaseTests(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT count(*) FROM profile_sign_in_pauses").fetchone()[0], 0)
         self.assertFalse((self.other / "data").exists())
 
+    def test_install_sets_up_the_bot_after_initializing_the_database(self):
+        with patch("zepuppeteer.telegram.cloudflare.install_cloudflare_bot") as install_bot, \
+                redirect_stdout(io.StringIO()):
+            main(["install", "--cloudflare-bot"])
+        self.assertTrue((self.checkout / "data/runs.sqlite").is_file())
+        install_bot.assert_called_once_with()
+
+    def test_default_install_never_calls_cloudflare(self):
+        with patch("zepuppeteer.telegram.cloudflare.install_cloudflare_bot") as install_bot, \
+                redirect_stdout(io.StringIO()):
+            main(["install"])
+        install_bot.assert_not_called()
+
     def test_all_cli_defaults_use_the_installation_database(self):
         expected = self.checkout / "data/runs.sqlite"
         app = parser()

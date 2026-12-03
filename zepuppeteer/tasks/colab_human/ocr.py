@@ -255,12 +255,15 @@ class ColabOCR:
 
     async def locate_cell_controls(self, marker):
         location = await self.find_cell(marker)
+        source_frame = self.frame
         # Hover over observed source text, then locate its controls visually.
         # No click is sent to a guessed gutter location.
         await self.act({'action': 'move', 'x': location.center[0], 'y': location.center[1]}, marker)
         frame = await self.look()
         matches = frame.markers(marker)
         if not matches:
+            if frame.source_line_unchanged(source_frame, location):
+                return location
             raise NeedsAttention(f'Could not re-identify {marker} after hovering its source; no Run control was clicked.')
         return unique(matches, marker)
 

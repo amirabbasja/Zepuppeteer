@@ -17,6 +17,7 @@ from .brave import find_brave, install_brave
 from .camoufox_browser import find_camoufox, install_camoufox, validate_desktop
 from .deadlines import resolve_stop_at_time, utcnow
 from .models import normalize_task_result
+from .telegram.notifications import warn_scheduler_pauses
 from .profiles import discover_profiles, load_profile, select_profiles
 from .runner import run_profiles, run_workflow  # Keep the original public runner import working.
 from .state import StateStore, default_state_db, read_history, read_sign_in_pauses
@@ -83,7 +84,19 @@ def parser() -> argparse.ArgumentParser:
         description="Run Camoufox workflows using a driver or native desktop input across profiles.",
         epilog="Legacy mode is also supported: zepuppeteer --profiles-dir PATH [--task FILE]")
     commands = result.add_subparsers(dest="command", required=True)
-    commands.add_parser("install", help="Initialize or update the shared application database")
+    install = commands.add_parser("install", help="Initialize the app database, optionally setting up the Cloudflare Telegram bot")
+    install.add_argument("--cloudflare-bot", action="store_true", help="Also reuse or deploy the Telegram bot on Cloudflare")
+    agent = commands.add_parser("agent", help="Connect configured local schedulers to the Cloudflare bot using REST polling")
+    agent.add_argument("--config", default="./data/telegram-agent.json", help="Private machine registration/configuration JSON")
+    agent.add_argument("--once", action="store_true", help="Report status, handle at most one command, acknowledge it, and exit")
+    for name, description in (
+        ("discontinue-schedule", "Remove saved plans and scheduling state so the current JSON can take effect today"),
+        ("resume-schedule", "Clear a legacy schedule-disable marker without removing saved plans"),
+    ):
+        management = commands.add_parser(name, help=description)
+        management.add_argument("--schedule", required=True, help="JSON configuration path identifying the schedule")
+        _state_argument(management)
+        management.add_argument("--dry-run", action="store_true", help="Preview the change without modifying the database")
     bot = commands.add_parser("bot", help="Keep Telegram commands available without a browser or scheduler")
     _state_argument(bot)
     bot.add_argument("--profiles-dir", default="./profiles")
@@ -97,19 +110,25 @@ def parser() -> argparse.ArgumentParser:
     workflow.add_argument("--artifacts-dir", default="./artifacts", help="Task output and failure evidence root")
     workflow.add_argument("--no-trace", action="store_true", help="Disable browser trace recording")
     workflow.add_argument("--stop-time", help="Manual workflow cutoff: HH:MM in UTC, or an ISO timestamp with offset")
-    schedule = commands.add_parser("schedule", help="Run due tasks from JSON schemes and profile overrides")
-    _profile_arguments(schedule)
-    _selection_arguments(schedule)
-    _browser_arguments(schedule)
-    schedule.add_argument("--schedule", default="./schedules/schedule.json", help="JSON schedule configuration")
-    schedule.add_argument("--poll-seconds", type=_positive_seconds, default=30,
-                          help="Seconds between due-task scans (default: 30)")
-    schedule.add_argument("--max-concurrent", type=_positive_integer, default=2,
-                          help="Maximum simultaneous profile jobs (default: 2; use 1 for sequential execution)")
-    schedule.add_argument("--once", action="store_true", help="Run currently due tasks once, then exit")
-    _state_argument(schedule)
-    schedule.add_argument("--artifacts-dir", default="./artifacts", help="Task output and failure evidence root")
-    schedule.add_argument("--no-trace", action="store_true", help="Disable browser trace recording")
+    for name, aliases, description, filename in (
+        ("session_scheduler", ["schedule"], "Run recurring sessions from JSON schemes and profile overrides", "schedule.json"),
+        ("auto_scheduler", [], "Plan and persist daily activity budgets, then run the saved sessions", "auto_schedule.json"),
+    ):
+        schedule = commands.add_parser(name, aliases=aliases, help=description)
+        _profile_arguments(schedule)
+        _selection_arguments(schedule)
+        _browser_arguments(schedule)
+        schedule.add_argument("--schedule", default=f"./schedules/{filename}", help="JSON schedule configuration")
+        schedule.add_argument("--poll-seconds", type=_positive_seconds, default=30,
+                              help="Seconds between due-task scans (default: 30)")
+        schedule.add_argument("--max-concurrent", type=_positive_integer, default=2,
+                              help="Maximum simultaneous profile jobs (default: 2; use 1 for sequential execution)")
+        schedule.add_argument("--once", action="store_true", help="Run currently due tasks once, then exit")
+        schedule.add_argument("--overrun", action="store_true",
+                              help="Remove this config's saved plans/progress and create a fresh schedule from its current JSON")
+        _state_argument(schedule)
+        schedule.add_argument("--artifacts-dir", default="./artifacts", help="Task output and failure evidence root")
+        schedule.add_argument("--no-trace", action="store_true", help="Disable browser trace recording")
     profiles = commands.add_parser("profiles", help="List selected profiles without opening Brave")
     _profile_arguments(profiles)
     _selection_arguments(profiles)
@@ -179,16 +198,38 @@ def _profile_json(profile):
 
 async def run(args) -> None:
     command = getattr(args, "command", None)
+    if command == "schedule":
+        command = args.command = "session_scheduler"
     if command == "install":
-        from .scheduler import ScheduleStore
-        from .telegram_commands import initialize
-        with ScheduleStore() as state:
+        from .auto_scheduler import AutoScheduleStore
+        from .telegram.commands import initialize
+        with AutoScheduleStore() as state:
             initialize(state)
             print(f"Application database ready at {state.path}")
+        if args.cloudflare_bot:
+            from .telegram.cloudflare import install_cloudflare_bot
+            install_cloudflare_bot()
         return
-    if command == "bot" or (command not in {"schedule", "profiles", "history", "resume-profile", "removeProfile", "remove-profile"}
+    if command == "agent":
+        from .telegram.agent import run_agent
+        run_agent(args.config, once=args.once)
+        return
+    if command in {"discontinue-schedule", "resume-schedule"}:
+        from .schedule_management import change_schedule_status
+        result = change_schedule_status(args.state_db, args.schedule,
+                                        discontinue=command == "discontinue-schedule", dry_run=args.dry_run)
+        print(json.dumps(result, indent=2))
+        return
+    if command in {"session_scheduler", "auto_scheduler"} and not args.dry_run and not args.overrun:
+        from .schedule_management import read_schedule_status
+        status = read_schedule_status(args.state_db, args.schedule)
+        if status["discontinued"]:
+            print(f"Schedule has a legacy disable marker: {status['schedule']}\n"
+                  "Use discontinue-schedule with the same --schedule path to remove its saved plan and start fresh.", flush=True)
+            return
+    if command == "bot" or (command not in {"session_scheduler", "auto_scheduler", "profiles", "history", "resume-profile", "removeProfile", "remove-profile"}
                              and not getattr(args, "dry_run", False)):
-        from .telegram_bot import telegram_app_bot
+        from .telegram.bot import telegram_app_bot
         profiles = getattr(args, "profile", None) or []
         if getattr(args, "profile_name", None):
             profiles = [args.profile_name]
@@ -251,7 +292,7 @@ async def _run(args) -> None:
         return
     workflow = load_workflow(workflow_path(args.workflow, args.config_dir)) if command == "run" else None
     browser_name = getattr(args, "browser", "brave") if command == "profiles" else "camoufox"
-    automated = command in {"run", "schedule"} or getattr(args, "task", None)
+    automated = command in {"run", "session_scheduler", "auto_scheduler"} or getattr(args, "task", None)
     pauses = read_sign_in_pauses(args.state_db) if automated else {}
     deferred = pauses if pauses and not args.dry_run else {}
     available_profiles = discover_profiles(args.profiles_dir, args.layout, browser=browser_name, defer_browser_for=deferred)
@@ -268,15 +309,18 @@ async def _run(args) -> None:
         else:
             print(json.dumps([_profile_json(profile) for profile in profiles], indent=2))
         return
+    if command == "auto_scheduler":
+        await _run_auto_command(args, available_profiles, profiles)
+        return
     manual_stop = (resolve_stop_at_time(args.stop_time, utcnow())
                    if command == "run" and args.stop_time else None)
     if workflow and any(step.wait_until_stop for step in workflow.steps) and manual_stop is None:
         raise ValueError(f"Workflow {workflow.name} requires --stop-time HH:MM, or a daily/weekly schedule window.")
     tasks = resolve_tasks(workflow) if workflow else None
     scheduled_jobs = []
-    if command == "schedule":
+    if command == "session_scheduler":
         from .schedule_config import load_schedule
-        from .scheduler import ScheduleStore, run_scheduler, schedule_plan, scheduler_lock
+        from .session_scheduler import ScheduleStore, run_scheduler, schedule_plan, scheduler_lock
 
         selected = {profile.name for profile in profiles}
         scheduled_jobs = [job for job in load_schedule(args.schedule, available_profiles, args.config_dir)
@@ -310,7 +354,9 @@ async def _run(args) -> None:
             plan["schedule"] = str(Path(args.schedule).expanduser().resolve())
             plan["max_concurrent"] = args.max_concurrent
             plan["desktop_lifecycle"] = "on-demand"
-            plan["scheduled_tasks"] = schedule_plan(scheduled_jobs, args.state_db)
+            plan["scheduled_tasks"] = schedule_plan(scheduled_jobs, args.state_db, fresh=args.overrun)
+            if args.overrun:
+                plan["overrun"] = True
             for item, job in zip(plan["scheduled_tasks"], scheduled_jobs):
                 item["browser"] = "camoufox"
                 item["automation"] = workflow_backend(job.workflow)
@@ -324,11 +370,18 @@ async def _run(args) -> None:
         from .profile_desktop import assign_desktop, desktop_dependencies
         from .schedule_worker import execute_scheduled_job
 
+        await warn_scheduler_pauses(scheduled_jobs, read_sign_in_pauses(args.state_db), scheduler="session_scheduler")
         # Install/locate the binary once; each worker owns its browser session.
         async with AsyncExitStack() as preparation:
             _, args.executable = await _browser_session("desktop", args, preparation)
         desktop_dependencies()
         with scheduler_lock(args.state_db), ScheduleStore(args.state_db) as state:
+            if args.overrun:
+                from .schedule_management import remove_saved_schedule
+                with state.connection:
+                    state.connection.execute("BEGIN IMMEDIATE")
+                    removed = remove_saved_schedule(state.connection, args.schedule)
+                print(f"Overrun: cleared saved scheduling state for {Path(args.schedule).expanduser().resolve()}: {removed}", flush=True)
             for profile in profiles:
                 assign_desktop(profile)
 
@@ -337,8 +390,9 @@ async def _run(args) -> None:
 
             print(f"Watching {len(scheduled_jobs)} scheduled task(s); "
                   f"up to {args.max_concurrent} simultaneous profiles; poll interval {args.poll_seconds:g}s.", flush=True)
-            from .telegram_bot import telegram_scheduler_bot
+            from .telegram.bot import telegram_scheduler_bot
             async with telegram_scheduler_bot(scheduled_jobs, state,
+                                              command="session_scheduler",
                                               profiles_dir=args.profiles_dir, config_dir=args.config_dir):
                 failed = await run_scheduler(scheduled_jobs, execute, state, poll_seconds=args.poll_seconds,
                                              once=args.once, artifact_root=args.artifacts_dir,
@@ -383,6 +437,57 @@ async def _run(args) -> None:
             playwright, executable = sessions.get("driver", (None, None))
             await run_profiles(playwright, profiles, executable, task, state_db=args.state_db,
                                task_name=Path(task_filename).name if task_filename else None, browser_for=browser_for)
+
+
+async def _run_auto_command(args, available_profiles, profiles):
+    from .auto_schedule_config import load_auto_schedule
+    from .auto_scheduler import AutoScheduleStore, auto_schedule_plan, planned_jobs, run_auto_scheduler
+    from .session_scheduler import scheduler_lock
+
+    requirements = load_auto_schedule(args.schedule, available_profiles, args.config_dir)
+    selected = {profile.name for profile in profiles}
+    if not any(job.profile.name in selected for job in requirements):
+        raise ValueError("No enabled auto_scheduler tasks match the selected profiles.")
+    for job in requirements:
+        resolve_tasks(job.workflow)
+    if args.dry_run:
+        plan = auto_schedule_plan(requirements, args.state_db, max_concurrent=args.max_concurrent, fresh=args.overrun)
+        plan["entries"] = [entry for entry in plan["entries"] if entry["profile"] in selected]
+        plan["scheduler"] = "auto_scheduler"
+        if args.overrun:
+            plan["overrun"] = True
+        plan["state_db"] = str(Path(args.state_db).expanduser().resolve())
+        print(json.dumps(plan, indent=2))
+        return
+    from .profile_desktop import desktop_dependencies
+    from .schedule_worker import execute_scheduled_job
+    from .telegram.bot import telegram_scheduler_bot
+
+    with scheduler_lock(args.state_db), AutoScheduleStore(args.state_db) as state:
+        if args.overrun:
+            removed = state.overrun_day(requirements, utcnow(), max_concurrent=args.max_concurrent)
+            print(f"Overrun: replaced saved scheduling state for {Path(args.schedule).expanduser().resolve()}: {removed}", flush=True)
+        plan = state.ensure_day(requirements, utcnow(), max_concurrent=args.max_concurrent)
+        jobs = [job for job in planned_jobs(plan) if job.profile.name in selected]
+        for job in jobs:
+            resolve_tasks(job.workflow)
+        await warn_scheduler_pauses(jobs, read_sign_in_pauses(args.state_db), scheduler="auto_scheduler")
+        async with AsyncExitStack() as preparation:
+            _, args.executable = await _browser_session("desktop", args, preparation)
+        desktop_dependencies()
+        print(f"auto_scheduler: saved day {plan['day']} ({plan['timezone']}) in {state.path}; "
+              f"{len(jobs)} selected session(s).", flush=True)
+
+        async def execute(job):
+            return await execute_scheduled_job(job, state, args)
+
+        async with telegram_scheduler_bot(jobs, state, command="auto_scheduler",
+                                          profiles_dir=args.profiles_dir, config_dir=args.config_dir):
+            failed = await run_auto_scheduler(requirements, execute, state, poll_seconds=args.poll_seconds,
+                once=args.once, artifact_root=args.artifacts_dir, max_concurrent=args.max_concurrent,
+                selected_profiles=selected, live_jobs=jobs)
+    if failed:
+        raise RuntimeError(f"{failed} auto_scheduler attempt(s) failed; inspect workflow history for details.")
 
 
 async def _browser_session(backend, args, stack):

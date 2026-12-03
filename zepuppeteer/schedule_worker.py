@@ -20,6 +20,7 @@ from .execution_policy import ProfileBlocked, ProfileInUse, execution_policy
 from .profile_transfer import atomic_write
 from .profiles import load_profile
 from .runner import run_workflow
+from .schedule_config import utcnow
 from .state import StateStore
 from .workflows import parse_workflow, resolve_tasks, task_platform
 from .vpn import vpn_required
@@ -68,6 +69,7 @@ def job_payload(job, state, args):
                "executable": args.executable, "no_install": args.no_install, "no_trace": args.no_trace,
                "run_id": row["run_id"], "scheduled_at": row["occurrence_at"],
                "stop_at": row["stop_at"], "timezone": job.recurrence.zone.key,
+               "scheduler": "auto_scheduler" if job.recurrence.type == "auto" else "session_scheduler",
                "retry_allowed": row["attempts"] < execution_policy(job.profile).max_attempts}
 
 
@@ -118,6 +120,20 @@ async def execute_scheduled_job(job, state, args):
                 raise asyncio.CancelledError
 
 
+def _auto_session_tasks(workflow, tasks, stop_at):
+    """Overdue recovery may finalize a session but must not restart activity."""
+    steps = {step.id: step for step in workflow.steps}
+
+    def bounded(task):
+        async def run(ctx):
+            if not steps[ctx.step_id].always_run and utcnow() >= stop_at:
+                return TaskResult(success=False, error=f"Auto session activity cutoff {stop_at.isoformat()} has passed.")
+            return await task(ctx)
+        return run
+
+    return {name: bounded(task) for name, task in tasks.items()}
+
+
 async def run_payload(payload):
     """Execute one occurrence plan; never recover scheduler claims."""
     from .cli import _browser_session
@@ -132,6 +148,8 @@ async def run_payload(payload):
         profile = load_profile(profile.manifest_path.parent, browser="camoufox")
     workflow = parse_workflow(payload["workflow"])
     tasks = resolve_tasks(workflow)
+    if payload.get("scheduler") == "auto_scheduler" and payload["stop_at"]:
+        tasks = _auto_session_tasks(workflow, tasks, datetime.fromisoformat(payload["stop_at"]))
     args = SimpleNamespace(executable=payload["executable"], no_install=payload["no_install"])
     with profile_runtime(profile, payload["run_id"]), StateStore(payload["state_db"]) as state:
         async with AsyncExitStack() as resources:

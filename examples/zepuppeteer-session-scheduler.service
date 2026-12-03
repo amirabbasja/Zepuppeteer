@@ -1,6 +1,6 @@
 # Managed by Zepuppeteer scripts/install_scheduler_service.py
 [Unit]
-Description=Zepuppeteer persistent scheduler
+Description=Zepuppeteer session_scheduler
 StartLimitIntervalSec=0
 
 [Service]
@@ -9,7 +9,7 @@ WorkingDirectory=/teamspace/studios/this_studio/Zepuppeteer
 Environment=PYTHONUNBUFFERED=1
 # Regenerate this unit from your desktop/VNC terminal to capture its session environment.
 Environment="DISPLAY=:1"
-ExecStart="/teamspace/studios/this_studio/Zepuppeteer/.venv/bin/python" "-m" "zepuppeteer" "schedule" "--schedule" "/teamspace/studios/this_studio/Zepuppeteer/schedules/pearl_worker.json" "--no-install" "--no-trace"
+ExecStart="/teamspace/studios/this_studio/Zepuppeteer/.venv/bin/python" "-m" "zepuppeteer" "session_scheduler" "--schedule" "/teamspace/studios/this_studio/Zepuppeteer/schedules/pearl_worker.json" "--no-install" "--no-trace"
 Restart=always
 RestartSec=10
 KillSignal=SIGINT

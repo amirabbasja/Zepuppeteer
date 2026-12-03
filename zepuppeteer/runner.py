@@ -16,7 +16,7 @@ from .camoufox_browser import launch_context, prepare_profile
 from .config import json_text
 from .deadlines import resolve_stop_at_time, utcnow
 from .models import NeedsAttention, RunSummary, SignInRequired, TaskContext, TaskResult, normalize_task_result
-from .notifications import deliver_sign_in_notices, notify_attention
+from .telegram.notifications import deliver_sign_in_notices, notify_attention
 from .state import StateStore
 from .workflows import task_platform, workflow_backend
 from .execution_policy import ProfileInUse, execution_policy, restriction

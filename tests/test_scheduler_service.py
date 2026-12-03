@@ -11,6 +11,31 @@ from scripts.install_scheduler_service import install_studio_startup_hook, main,
 
 
 class SchedulerServiceTests(unittest.TestCase):
+    def test_service_selects_the_scheduler_command(self):
+        user = pwd.getpwuid(os.getuid()).pw_name
+        for scheduler in ("session_scheduler", "auto_scheduler"):
+            unit = render_service(Path("/repo"), Path("/schedule.json"), user, scheduler=scheduler)
+            self.assertIn(f'"zepuppeteer" "{scheduler}" "--schedule"', unit)
+        with self.assertRaises(ValueError):
+            render_service(Path("/repo"), Path("/schedule.json"), user, scheduler="unknown")
+
+    def test_auto_service_and_studio_startup_hook_keep_the_selected_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".venv/bin").mkdir(parents=True)
+            (root / ".venv/bin/python").touch()
+            schedule = root / "auto_schedule.json"
+            schedule.write_text("{}")
+            output = root / "auto.service"
+            user = pwd.getpwuid(os.getuid()).pw_name
+            main(["--repo-dir", directory, "--schedule", str(schedule), "--scheduler", "auto_scheduler",
+                  "--user", user, "--output", str(output)])
+            self.assertIn('"zepuppeteer" "auto_scheduler"', output.read_text())
+            (root / ".lightning_studio").mkdir()
+            account = SimpleNamespace(pw_name=user, pw_uid=os.getuid(), pw_dir=directory)
+            install_studio_startup_hook(root, schedule, account, "zepuppeteer-auto-scheduler.service", scheduler="auto_scheduler")
+            self.assertIn("--scheduler auto_scheduler", (root / ".lightning_studio/on_start.sh").read_text())
+
     def test_service_captures_desktop_session_environment(self):
         environment = {"DISPLAY": ":1", "XAUTHORITY": "/home/test user/.Xauthority",
                        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"}
@@ -18,6 +43,21 @@ class SchedulerServiceTests(unittest.TestCase):
             unit = render_service(Path("/repo"), Path("/schedule.json"), pwd.getpwuid(os.getuid()).pw_name)
         for key, value in environment.items():
             self.assertIn(f'Environment="{key}={value}"', unit)
+
+    def test_service_and_boot_hook_preserve_browser_discovery_environment(self):
+        environment = {"XDG_CACHE_HOME": "/shared/browser-cache",
+                       "CAMOUFOX_EXECUTABLE_PATH": "/opt/camoufox/camoufox-bin"}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, environment, clear=True):
+            root = Path(directory)
+            (root / ".lightning_studio").mkdir()
+            account = SimpleNamespace(pw_name=pwd.getpwuid(os.getuid()).pw_name,
+                                      pw_uid=os.getuid(), pw_dir=directory)
+            unit = render_service(root, root / "schedule.json", account.pw_name, user_service=True)
+            install_studio_startup_hook(root, root / "schedule.json", account, "scheduler.service")
+            hook = (root / ".lightning_studio/on_start.sh").read_text()
+        for key, value in environment.items():
+            self.assertIn(f'Environment="{key}={value}"', unit)
+            self.assertIn(f'{key}={value}', hook)
 
     def test_boot_service_uses_persistent_state_and_restarts_without_a_terminal(self):
         unit = render_service(Path("/repo with spaces"), Path("/repo with spaces/schedule.json"),
@@ -62,9 +102,9 @@ class SchedulerServiceTests(unittest.TestCase):
             ])
             controls = [item.args[0] for item in run.call_args_list[2:]]
             self.assertEqual(controls, [["systemctl", "--user", action, *tail] for action, tail in (
-                ("daemon-reload", []), ("enable", ["zepuppeteer-scheduler.service"]),
-                ("restart", ["zepuppeteer-scheduler.service"]))])
-            unit = (root / ".config/systemd/user/zepuppeteer-scheduler.service").read_text()
+                ("daemon-reload", []), ("enable", ["zepuppeteer-session-scheduler.service"]),
+                ("restart", ["zepuppeteer-session-scheduler.service"]))])
+            unit = (root / ".config/systemd/user/zepuppeteer-session-scheduler.service").read_text()
             self.assertNotIn("User=", unit)
             self.assertIn("WantedBy=default.target", unit)
             configured = hook.read_text()
@@ -74,7 +114,7 @@ class SchedulerServiceTests(unittest.TestCase):
             self.assertIn("default.target.wants", configured)
             self.assertIn("--user-service --install", configured)
             self.assertEqual((studio / "on_start.sh.before-zepuppeteer").read_text(), original)
-            install_studio_startup_hook(root, schedule, account, "zepuppeteer-scheduler.service")
+            install_studio_startup_hook(root, schedule, account, "zepuppeteer-session-scheduler.service")
             self.assertEqual(hook.read_text(), configured)
             self.assertEqual(configured.count("# BEGIN Zepuppeteer scheduler"), 1)
             subprocess.run(["bash", "-n", str(hook)], check=True)

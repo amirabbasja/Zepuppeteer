@@ -12,10 +12,10 @@ from zepuppeteer.cli import parser, run
 from zepuppeteer.schedule_config import utcnow
 from zepuppeteer.models import Profile, Step, Workflow
 from zepuppeteer.scheduler import ScheduleStore
-from zepuppeteer.telegram_bot import (
+from zepuppeteer.telegram.bot import (
     command_reply, listener_lock, poll_commands, telegram_app_bot, telegram_scheduler_bot,
 )
-from zepuppeteer.telegram_commands import initialize, request_reply, run_requests
+from zepuppeteer.telegram.commands import initialize, request_reply, run_requests
 
 
 class TelegramControlTests(unittest.IsolatedAsyncioTestCase):
@@ -32,11 +32,11 @@ class TelegramControlTests(unittest.IsolatedAsyncioTestCase):
         (self.config / 'workflows').mkdir(parents=True)
         (self.config / 'workflows/demo.toml').write_text(
             'name="demo"\n[[steps]]\ntask="demo.fill_form"\n')
-        self.enterContext(patch('zepuppeteer.telegram_bot.BOT_LOCK_DIR', self.root / 'locks'))
-        self.send = self.enterContext(patch('zepuppeteer.telegram_commands._send_telegram'))
+        self.enterContext(patch('zepuppeteer.telegram.bot.BOT_LOCK_DIR', self.root / 'locks'))
+        self.send = self.enterContext(patch('zepuppeteer.telegram.commands._send_telegram'))
         async def inline(function, *args):
             return function(*args)
-        self.enterContext(patch('zepuppeteer.telegram_bot.asyncio.to_thread', side_effect=inline))
+        self.enterContext(patch('zepuppeteer.telegram.bot.asyncio.to_thread', side_effect=inline))
 
     def request(self, text, update_id=1, **options):
         return request_reply(text, self.state, 'token', update_id,
@@ -100,9 +100,9 @@ class TelegramControlTests(unittest.IsolatedAsyncioTestCase):
             {'update_id': 3, 'message': {'chat': {'id': 123}, 'text': '/run demo "account one"'}},
             {'update_id': 4, 'message': {'chat': {'id': 123}, 'date': 1, 'text': '/status'}},
         ]
-        with patch('zepuppeteer.telegram_bot._fetch_updates', side_effect=[updates, asyncio.CancelledError]), \
-                patch('zepuppeteer.telegram_bot._send_telegram') as send, \
-                patch('zepuppeteer.telegram_bot.asyncio.sleep', new_callable=AsyncMock):
+        with patch('zepuppeteer.telegram.bot._fetch_updates', side_effect=[updates, asyncio.CancelledError]), \
+                patch('zepuppeteer.telegram.bot._send_telegram') as send, \
+                patch('zepuppeteer.telegram.bot.asyncio.sleep', new_callable=AsyncMock):
             with self.assertRaises(asyncio.CancelledError):
                 await poll_commands([], self.state, 'token', '123', profiles_dir=self.profiles, config_dir=self.config)
         self.assertEqual(len(self.rows()), 1)
@@ -120,7 +120,7 @@ class TelegramControlTests(unittest.IsolatedAsyncioTestCase):
             return 130
         process = SimpleNamespace(returncode=None, wait=AsyncMock(side_effect=wait),
                                   terminate=Mock(side_effect=finished.set), kill=Mock(side_effect=finished.set))
-        with patch('zepuppeteer.telegram_commands.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as spawn:
+        with patch('zepuppeteer.telegram.commands.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as spawn:
             worker = asyncio.create_task(run_requests(self.state, 'token', '123', profiles_dir=self.profiles, config_dir=self.config))
             try:
                 await self.until(lambda: spawn.await_count == 1)
@@ -143,7 +143,7 @@ class TelegramControlTests(unittest.IsolatedAsyncioTestCase):
             return 0
         process = SimpleNamespace(returncode=None, wait=AsyncMock(side_effect=wait),
                                   terminate=Mock(side_effect=finished.set), kill=Mock(side_effect=finished.set))
-        with patch('zepuppeteer.telegram_commands.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as spawn:
+        with patch('zepuppeteer.telegram.commands.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as spawn:
             worker = asyncio.create_task(run_requests(self.state, 'token', '123', profiles_dir=self.profiles, config_dir=self.config))
             await self.until(lambda: process.wait.await_count > 0)
             worker.cancel()
@@ -161,7 +161,7 @@ class TelegramControlTests(unittest.IsolatedAsyncioTestCase):
         self.state.connection.execute('UPDATE telegram_requests SET created_at=?',
                                      ((utcnow() - timedelta(minutes=6)).isoformat(),))
         self.state.connection.commit()
-        with patch('zepuppeteer.telegram_commands.asyncio.create_subprocess_exec') as spawn:
+        with patch('zepuppeteer.telegram.commands.asyncio.create_subprocess_exec') as spawn:
             worker = asyncio.create_task(run_requests(self.state, 'token', '123'))
             await self.until(lambda: self.rows()[0]['status'] == 'expired')
             worker.cancel()
@@ -173,7 +173,7 @@ class TelegramControlTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(returncode=returncode):
                 self.request('/run demo "account one"', update)
                 process = SimpleNamespace(returncode=returncode, wait=AsyncMock(return_value=returncode))
-                with patch('zepuppeteer.telegram_commands.asyncio.create_subprocess_exec', AsyncMock(return_value=process)):
+                with patch('zepuppeteer.telegram.commands.asyncio.create_subprocess_exec', AsyncMock(return_value=process)):
                     worker = asyncio.create_task(run_requests(self.state, 'token', '123',
                         profiles_dir=self.profiles, config_dir=self.config))
                     try:
@@ -215,9 +215,9 @@ class TelegramControlTests(unittest.IsolatedAsyncioTestCase):
     async def test_runtime_is_visible_to_standalone_bot_and_clean_shutdown_is_offline(self):
         async def forever(*args, **kwargs):
             await asyncio.Event().wait()
-        with patch('zepuppeteer.telegram_bot._telegram_credentials', return_value=('token', '123')), \
-                patch('zepuppeteer.telegram_bot.poll_commands', side_effect=forever), \
-                patch('zepuppeteer.telegram_bot.run_requests', side_effect=forever):
+        with patch('zepuppeteer.telegram.bot._telegram_credentials', return_value=('token', '123')), \
+                patch('zepuppeteer.telegram.bot.poll_commands', side_effect=forever), \
+                patch('zepuppeteer.telegram.bot.run_requests', side_effect=forever):
             async with telegram_scheduler_bot([], self.state, command='run', profiles=['account one']):
                 with ScheduleStore(self.state.path) as other:
                     reply = command_reply('/status account one', [], other)
@@ -231,9 +231,9 @@ class TelegramControlTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
         async def execute(*args, **kwargs):
             await asyncio.Event().wait()
-        with patch('zepuppeteer.telegram_bot._telegram_credentials', return_value=('token', '123')), \
-                patch('zepuppeteer.telegram_bot.poll_commands', side_effect=poll), \
-                patch('zepuppeteer.telegram_bot.run_requests', side_effect=execute):
+        with patch('zepuppeteer.telegram.bot._telegram_credentials', return_value=('token', '123')), \
+                patch('zepuppeteer.telegram.bot.poll_commands', side_effect=poll), \
+                patch('zepuppeteer.telegram.bot.run_requests', side_effect=execute):
             first = telegram_scheduler_bot([], self.state, command='bot')
             with ScheduleStore(self.state.path) as other:
                 second = telegram_scheduler_bot([], other, command='run')
@@ -250,7 +250,7 @@ class TelegramControlTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_credentials_do_not_create_database_or_swallow_application_errors(self):
         path = self.root / 'missing/state.sqlite'
-        with patch('zepuppeteer.telegram_bot._telegram_credentials', return_value=('', '')):
+        with patch('zepuppeteer.telegram.bot._telegram_credentials', return_value=('', '')):
             with self.assertRaisesRegex(RuntimeError, 'application failed'):
                 async with telegram_app_bot('run', state_db=path):
                     raise RuntimeError('application failed')
@@ -261,10 +261,10 @@ class TelegramControlTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cli_standalone_bot_needs_no_browser_and_runtime_dry_run_has_no_listener(self):
         with patch('zepuppeteer.cli._run', new_callable=AsyncMock) as execute, \
-                patch('zepuppeteer.telegram_bot._telegram_credentials', return_value=('', '')):
+                patch('zepuppeteer.telegram.bot._telegram_credentials', return_value=('', '')):
             await run(parser().parse_args(['run', '--workflow', 'demo', '--dry-run']))
             execute.assert_awaited_once()
         with patch('zepuppeteer.cli.discover_profiles', side_effect=AssertionError('No browser discovery')), \
-                patch('zepuppeteer.telegram_bot._telegram_credentials', return_value=('', '')):
+                patch('zepuppeteer.telegram.bot._telegram_credentials', return_value=('', '')):
             with self.assertRaisesRegex(ValueError, 'Configure'):
                 await run(parser().parse_args(['bot', '--state-db', str(self.state.path)]))

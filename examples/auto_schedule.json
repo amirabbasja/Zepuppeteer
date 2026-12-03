@@ -1,0 +1,41 @@
+{
+    "timezone": "UTC",
+    "telegram_updates": {
+        "task_errors": true,
+        "task_start": false,
+        "Task_finish": false
+    },
+    "schemes": {
+        "daily_colab": {
+            "tasks": {
+                "notebook": {
+                    "workflow": "colab_human_session",
+                    "daily_minutes": [120, 180],
+                    "parts": 3,
+                    "start_time": "08:00",
+                    "stop_time": "18:00",
+                    "params": {
+                        "keep_alive_every_minutes": [10, 15],
+                        "task_number": "random"
+                    }
+                }
+            }
+        }
+    },
+    "profiles": {
+        "account-1": {
+            "scheme": "daily_colab"
+        },
+        "account-2": {
+            "scheme": "daily_colab",
+            "overrides": {
+                "notebook": {
+                    "daily_minutes": [90, 120],
+                    "parts": 2,
+                    "start_time": "12:00",
+                    "stop_time": "22:00"
+                }
+            }
+        }
+    }
+}

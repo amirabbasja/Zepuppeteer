@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from zepuppeteer.models import NeedsAttention, Profile, SignInRequired, Step, TaskResult, Workflow, task_result
-from zepuppeteer.notifications import deliver_sign_in_notices
+from zepuppeteer.telegram.notifications import deliver_sign_in_notices
 from zepuppeteer.runner import run_workflow
 from zepuppeteer.schedule_config import load_schedule
 from zepuppeteer.state import StateStore, read_history
@@ -180,7 +180,7 @@ class WorkflowRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.details(summary.run_id)["steps"][0]["result"], result)
 
     async def test_sign_out_skips_every_later_step_and_other_profiles_can_finish(self):
-        send = self.enterContext(patch("zepuppeteer.notifications._notify", AsyncMock(return_value=True)))
+        send = self.enterContext(patch("zepuppeteer.telegram.notifications._notify", AsyncMock(return_value=True)))
         @task_result
         async def check(ctx):
             if ctx.profile.name == "one":
@@ -219,7 +219,7 @@ class WorkflowRunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(send.await_count, 4)
 
     async def test_undelivered_skip_is_retried_once_across_connections(self):
-        send = self.enterContext(patch("zepuppeteer.notifications._notify", AsyncMock(side_effect=[True, False])))
+        send = self.enterContext(patch("zepuppeteer.telegram.notifications._notify", AsyncMock(side_effect=[True, False])))
         await self.execute([Step("check", "check"), Step("after", "after")],
                            {"check": AsyncMock(side_effect=SignInRequired("Signed out"))}, profiles=self.profiles[:1])
         self.assertEqual(send.await_count, 2)

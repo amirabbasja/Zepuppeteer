@@ -341,6 +341,24 @@ class TunnelTests(VPNFixture):
 
 
 class ProcessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_probe_reports_connection_diagnostic_without_proxy_credentials(self):
+        credentials = "vpncheck:private-proxy-password"
+
+        async def spawn(*args, **kwargs):
+            diagnostic = (f"curl: (7) Failed to connect to 1.1.1.1 port 443; {credentials}".encode()
+                          if "--show-error" in args else b"")
+            process = Mock(returncode=7)
+            process.communicate = AsyncMock(return_value=(b"0.01", diagnostic))
+            return process
+
+        with patch(f"{TASK}.asyncio.create_subprocess_exec", side_effect=spawn):
+            with self.assertRaises(RuntimeError) as error:
+                await vpn._probe("/curl", vpn.DEFAULT_URL, 4,
+                                 proxy=("socks5h://127.0.0.1:123", credentials))
+        self.assertIn("Failed to connect to 1.1.1.1 port 443", str(error.exception))
+        self.assertNotIn(credentials, str(error.exception))
+        self.assertNotIn("private-proxy-password", str(error.exception))
+
     async def test_probe_forces_proxy_and_ignores_curl_config(self):
         with patch(f"{TASK}._command", AsyncMock(return_value=(0, "0.125"))) as command:
             self.assertEqual(await vpn._probe("/curl", vpn.DEFAULT_URL, 4, proxy=("socks5h://127.0.0.1:123", "u:p")), 125)

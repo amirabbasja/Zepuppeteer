@@ -266,7 +266,7 @@ async def profile_desktop(profile, *, view=False):
                                                   stdout=log, stderr=log)
                     record(window_manager)
                     if viewer_command:
-                        viewer = await _spawn(viewer_command, "-AcceptClipboard=0", "-SendClipboard=0", str(socket),
+                        viewer = await _spawn(viewer_command, "-AcceptClipboard=1", "-SendClipboard=1", str(socket),
                                               env=main_environment, stdout=log, stderr=log)
                         record(viewer)
                     for name in _ENVIRONMENT:

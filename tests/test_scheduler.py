@@ -94,6 +94,7 @@ class RecurrenceTests(unittest.TestCase):
 class ScheduleFixture:
     def setUp(self):
         self.enterContext(patch("zepuppeteer.camoufox_browser._options", side_effect=lambda **options: options))
+        self.enterContext(patch("zepuppeteer.telegram.notifications._notify", AsyncMock(return_value=True)))
         self.telegram = AsyncMock(return_value=True)
         telegram_patch = patch("zepuppeteer.scheduler.notify_scheduler_event", self.telegram)
         telegram_patch.start()
@@ -983,7 +984,7 @@ class SchedulerCLITests(ScheduleFixture, unittest.TestCase):
         async def direct_task(task, ctx):
             return await task(ctx)
         self.enterContext(patch("zepuppeteer.browser_safety.run_guarded_task", side_effect=direct_task))
-        self.enterContext(patch("zepuppeteer.telegram_bot._telegram_credentials", return_value=("", "")))
+        self.enterContext(patch("zepuppeteer.telegram.bot._telegram_credentials", return_value=("", "")))
         self.enterContext(patch.dict("os.environ", {"DISPLAY": ":1"}))
         self.enterContext(patch("zepuppeteer.profile_desktop.desktop_dependencies"))
         self.enterContext(patch("zepuppeteer.schedule_worker.profile_desktop", side_effect=lambda _: nullcontext()))

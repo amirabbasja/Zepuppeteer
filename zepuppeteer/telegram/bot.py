@@ -10,20 +10,52 @@ from uuid import uuid4
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from .notifications import _send_telegram, _telegram_credentials, deliver_sign_in_notices
-from .schedule_config import utcnow
-from .state import default_state_db
-from .telegram_commands import initialize, request_reply, run_requests
+from .notifications import _send_telegram, _telegram_credentials, deliver_sign_in_notices, message_chunks
+from ..schedule_config import utcnow
+from .schedule_display import format_schedule
+from .schedule_queries import daily_schedule_reply
+from ..state import default_state_db
+from .commands import initialize, request_reply, run_requests
+from .cloudflare import cloudflare_url
 
 
-HELP = ("Zepuppeteer commands:\n/ping — check the command listener\n"
-        "/schedules [profile] — configured task schedules\n"
-        "/history [profile] — last 10 completed attempts\n"
-        "/upcoming [profile] — next due time for each task\n"
-        "/status [profile] — active processes and saved task status\n"
-        "/run WORKFLOW PROFILE — queue a desktop workflow\n"
-        "/stop [REQUEST_ID] — cancel a Telegram workflow request\n"
-        "/requests — last 10 workflow requests\n/help — this list")
+HELP = ("Zepuppeteer bot\n\n"
+        "📅 Daily schedules\n"
+        "/profile_schedule PROFILE [DATE]\n"
+        "  A profile's saved sessions, parts and times for that day.\n"
+        "/task_schedule TASK [DATE]\n"
+        "  Which profiles run that task, and when.\n\n"
+        "📋 Status and history\n"
+        "/active_schedules [PROFILE]\n"
+        "  Configured schedules, timezones and statuses.\n"
+        "/schedules [PROFILE]\n"
+        "  Same as /active_schedules.\n"
+        "/upcoming [PROFILE]\n"
+        "  The next saved time for each task.\n"
+        "/status [PROFILE]\n"
+        "  Active processes and saved scheduler status.\n"
+        "/history [PROFILE]\n"
+        "  The last 10 completed attempts.\n\n"
+        "▶️ Workflow controls\n"
+        "/run WORKFLOW PROFILE\n"
+        "  Queue a workflow for one profile.\n"
+        "/stop [REQUEST_ID]\n"
+        "  Stop a Telegram workflow; omit the ID for the current request.\n"
+        "/requests\n"
+        "  Recent Telegram requests, with IDs and statuses.\n\n"
+        "ℹ️ Help and connection\n"
+        "/ping — check that the listener is online.\n"
+        "/help — show this guide.\n"
+        "/start, /helpp — also show this guide.\n\n"
+        "Names in brackets are optional. DATE is YYYY-MM-DD; omit it for today\n"
+        "in each schedule's timezone. Daily queries read saved auto-scheduler plans.\n"
+        "TASK can be a scheduled task ID, workflow name or exact step task name.\n"
+        "Put names containing spaces in quotes.\n\n"
+        "Examples\n"
+        "/profile_schedule acc5\n"
+        "/task_schedule notebook 2026-12-03\n"
+        '/profile_schedule "account one" 2026-12-03\n'
+        '/run colab_human "account one"')
 
 BOT_LOCK_DIR = default_state_db().parent
 
@@ -50,6 +82,39 @@ def _runtime_status(state, profile, now):
         f" — started {row['started_at']}" for row in sessions)
 
 
+def _json_object(value):
+    try:
+        data = json.loads(value)
+        return data if isinstance(data, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def _saved_timing(state, row):
+    if _has_table(state, "auto_schedule_days"):
+        saved = state.connection.execute("SELECT plan_json FROM auto_schedule_days WHERE execution_source=?",
+                                         (row["config"],)).fetchone()
+        plan = _json_object(saved[0]) if saved else {}
+        entries = plan.get("entries", [])
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            profile = entry.get("profile")
+            name = profile.get("name") if isinstance(profile, dict) else profile
+            if name == row["profile"] and entry.get("id") == row["task_id"]:
+                return {"type": "auto", "timezone": plan.get("timezone", "UTC"),
+                        **{key: entry.get(key) for key in ("minutes", "start_at", "stop_at")}}
+    if _has_table(state, "telegram_schedule_definitions"):
+        saved = state.connection.execute("SELECT timing_json FROM telegram_schedule_definitions "
+            "WHERE config=? AND profile=? AND task_id=?", (row["config"], row["profile"], row["task_id"])).fetchone()
+        timing = _json_object(saved[0]) if saved else {}
+        if timing:
+            return timing
+    if row["occurrence_at"] and row["stop_at"]:
+        return {"start_at": row["occurrence_at"], "stop_at": row["stop_at"], "timezone": "UTC"}
+    return {}
+
+
 def _saved_reply(command, profile, state, now):
     """Query saved state without recovering, starting, or rescheduling any jobs."""
     if command == "/history":
@@ -72,18 +137,23 @@ def _saved_reply(command, profile, state, now):
         WHERE (? IS NULL OR profile=?) ORDER BY next_run_at, profile, task_id""", (profile, profile)).fetchall()
     if not rows:
         return "No saved schedules match. Start the scheduler once to register its configuration."
-    active = any(row["command"] == "schedule" for row in _active_sessions(state, now))
+    active = any(row["command"] in ("schedule", "session_scheduler", "auto_scheduler")
+                 for row in _active_sessions(state, now))
     lines = ["Saved schedules:" if command == "/schedules" else "Saved scheduler state:"]
     if not active:
-        lines.append("Scheduler is offline. These are last recorded values, not live execution or eligible due times.")
+        lines.append("Scheduler is offline. Showing last saved information." if command == "/schedules" else
+                     "Scheduler is offline. These are last recorded values, not live execution or eligible due times.")
+    if command == "/schedules":
+        for row in rows:
+            status = "discontinued" if state.discontinued_at(row["config"]) is not None else row["status"]
+            lines.append(format_schedule(row["profile"], row["task_id"], _saved_timing(state, row),
+                status=status, next_run=row["next_run_at"], error=row["error"],
+                paused_reason=state.sign_in_reason(row["profile"])))
+        return "\n\n".join(lines)
     for row in rows:
-        lines.append(f"{row['profile']} / {row['task_id']}: {row['status']}\n"
+        status = "discontinued" if state.discontinued_at(row["config"]) is not None else row["status"]
+        lines.append(f"{row['profile']} / {row['task_id']}: {status}\n"
                      f"  Saved next time: {row['next_run_at']}")
-        if command == "/schedules" and _has_table(state, "telegram_schedule_definitions"):
-            definition = state.connection.execute("""SELECT timing_json FROM telegram_schedule_definitions
-                WHERE config=? AND profile=? AND task_id=?""", (row["config"], row["profile"], row["task_id"])).fetchone()
-            if definition:
-                lines.append("  " + definition["timing_json"])
         if row["error"]:
             lines.append("  Error: " + row["error"])
     return "\n".join(lines)
@@ -113,10 +183,17 @@ def command_reply(text, jobs, state, *, now=None):
     if not parts or not parts[0].startswith("/"):
         return None
     command = parts[0].split("@", 1)[0].lower()
-    if command in ("/start", "/help"):
+    if command == "/active_schedules":
+        command = "/schedules"
+    if command in ("/start", "/help", "/helpp"):
         return HELP
     if command == "/ping":
         return "Zepuppeteer Telegram listener is online."
+    if command in ("/profile_schedule", "/task_schedule"):
+        now = now or utcnow()
+        active = any(job.recurrence.type == "auto" for job in jobs) or any(
+            row["command"] == "auto_scheduler" for row in _active_sessions(state, now))
+        return daily_schedule_reply(command, parts[1] if len(parts) > 1 else "", state, now, scheduler_active=active)
     if command not in ("/schedules", "/history", "/upcoming", "/status"):
         return "Unknown command.\n" + HELP
     now = now or utcnow()
@@ -128,23 +205,31 @@ def command_reply(text, jobs, state, *, now=None):
         return _runtime_status(state, profile, now) + "\n\n" + reply if command == "/status" else reply
     selected = [job for job in jobs if profile is None or job.profile.name == profile]
     if not selected:
-        reply = "No scheduled tasks match that profile. Use /schedules to list profiles."
+        reply = "No scheduled tasks match that profile. Use /active_schedules to list profiles."
         return _runtime_status(state, profile, now) + "\n\n" + reply if command == "/status" else reply
     rows = [(job, state.entry(job)) for job in selected]
     if command == "/upcoming":
         rows.sort(key=lambda item: item[1]["next_run_at"] if item[1] else "")
     lines = [{"/schedules": "Configured schedules:", "/upcoming": "Upcoming tasks:",
               "/status": "Scheduler status:"}[command]]
+    if command == "/schedules":
+        for job, row in rows:
+            status = "discontinued" if state.discontinued_at(job.source) is not None else row["status"] if row else None
+            lines.append(format_schedule(job.profile.name, job.id, job.recurrence.as_dict(), status=status,
+                next_run=row["next_run_at"] if row else None, error=row["error"] if row else None,
+                paused_reason=state.sign_in_reason(job.profile.name)))
+        return "\n\n".join(lines)
     for job, row in rows:
         prefix = f"{job.profile.name} / {job.id}"
-        if command == "/schedules":
-            timing = job.recurrence.as_dict()
-            lines.append(f"{prefix} (scheme: {job.scheme})\n  " + json.dumps(timing))
+        if state.discontinued_at(job.source) is not None:
+            lines.append(f"{prefix}: DISCONTINUED")
             continue
         if row is None:
             lines.append(f"{prefix}: initializing")
             continue
-        if row["status"] == "suspended":
+        if job.recurrence.type == "auto" and row["status"] not in ("pending", "running", "interrupted", "cancelled"):
+            lines.append(f"{prefix}: {row['status']}\n  Saved session ended: {_time(job.recurrence.stop.isoformat(), job)}")
+        elif row["status"] == "suspended":
             lines.append(f"{prefix}: SUSPENDED until scheduler restart\n  Error: {row['error'] or ''}")
         elif row["status"] == "running":
             lines.append(f"{prefix}: RUNNING since {_time(row['last_attempt_at'], job)}\n"
@@ -157,20 +242,6 @@ def command_reply(text, jobs, state, *, now=None):
     if command == "/status":
         reply = _runtime_status(state, profile, now) + "\n\n" + reply
     return reply
-
-
-def message_chunks(text, limit=3500):
-    """Split full replies at Telegram's UTF-16 size limit without dropping results."""
-    chunk, size = [], 0
-    for char in text:
-        units = len(char.encode("utf-16-le")) // 2
-        if size + units > limit:
-            yield "".join(chunk)
-            chunk, size = [], 0
-        chunk.append(char)
-        size += units
-    if chunk:
-        yield "".join(chunk)
 
 
 async def poll_commands(jobs, state, token, chat_id, *, poll_seconds=3,
@@ -270,14 +341,18 @@ async def _retry_sign_in_notices(state):
 
 
 @asynccontextmanager
-async def telegram_scheduler_bot(jobs, state, *, enabled=True, command="schedule", profiles=(), required=False,
+async def telegram_scheduler_bot(jobs, state, *, enabled=True, command="session_scheduler", profiles=(), required=False,
                                  profiles_dir="./profiles", config_dir="./config"):
     workers = []
     session = None
     if enabled:
         try:
             token, chat_id = _telegram_credentials()
-            if not token or not chat_id:
+            if token and cloudflare_url(token):
+                if required:
+                    raise ValueError("This Telegram bot is hosted on Cloudflare. Use /help in Telegram; "
+                                     "the local polling listener must stay stopped while its webhook is active.")
+            elif not token or not chat_id:
                 if required:
                     raise ValueError("Configure telegram_bot_token and numeric telegram_chat_id in .env first.")
             else:
@@ -326,7 +401,7 @@ async def telegram_app_bot(command, *, state_db=None, profiles=(), required=Fals
         if not token or not chat_id:
             yield
             return
-    from .scheduler import ScheduleStore
+    from ..session_scheduler import ScheduleStore
     with ScheduleStore(state_db) as state:
         async with telegram_scheduler_bot([], state, command=command, profiles=profiles, required=required,
                                            profiles_dir=profiles_dir, config_dir=config_dir):

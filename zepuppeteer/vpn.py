@@ -219,6 +219,9 @@ class VPNRoute:
 
     async def _start_wireguard(self, config, secrets, addresses, mtu, networks, dns):
         self._configured_dns = tuple(map(str, dns))
+        self._wireguard_addresses = tuple(addresses)
+        self._wireguard_mtu = mtu
+        self._wireguard_networks = tuple(networks)
         name = self.namespace
         self._config_path = f"/etc/wireguard/.zepuppeteer-{name}.conf"
         await self._change([*self._sudo, self._ip, "link", "add", name, "type", "wireguard"],
@@ -234,18 +237,7 @@ class VPNRoute:
                            "Remove staged WireGuard keys", "config", False)
         await self._change([*self._sudo, self._ip, "link", "set", name, "netns", name],
                            "Isolate browser WireGuard interface", "moved")
-        local = [*self._sudo, self._ip, "-n", name]
-        for address in addresses:
-            options = ["nodad"] if ipaddress.ip_interface(address).version == 6 else []
-            await probe._command([*local, "address", "add", address, "dev", name, *options],
-                                 label="Set browser VPN address")
-        await probe._command([*local, "link", "set", "dev", name, "mtu", str(mtu), "up"],
-                             label="Enable browser VPN interface")
-        # Route all allowed prefixes, including provider default routes. Other
-        # destinations have no route; no host-facing interface exists here.
-        for network in sorted(set(networks), key=lambda network: (network.version, network.prefixlen, int(network.network_address))):
-            await probe._command([*local, f"-{network.version}", "route", "replace", str(network), "dev", name],
-                                 label="Route browser traffic only through WireGuard")
+        await self._configure_wireguard_interface()
         await probe._command([*self._sudo, self._mkdir, "-p", "/etc/netns"],
                              label="Prepare isolated resolver directory")
         self._dns_path = f"/etc/netns/{name}"
@@ -260,6 +252,23 @@ class VPNRoute:
             await probe._command([*self._sudo, self._install, "-m", "644", "-T", "/dev/stdin", f"{self._dns_path}/{filename}"],
                                  label="Set isolated browser resolver", input=contents)
         self.browser_args = ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic"]
+
+    async def _configure_wireguard_interface(self):
+        # Taking a link down removes its routes and can remove IPv6 addresses.
+        # Reapply only this profile's validated settings, both at startup and
+        # after the tunnel-loss test. replace also handles retained IPv4 addresses.
+        name = self.namespace
+        local = [*self._sudo, self._ip, "-n", name]
+        for address in self._wireguard_addresses:
+            options = ["nodad"] if ipaddress.ip_interface(address).version == 6 else []
+            await probe._command([*local, "address", "replace", address, "dev", name, *options],
+                                 label="Set browser VPN address")
+        await probe._command([*local, "link", "set", "dev", name, "mtu", str(self._wireguard_mtu), "up"],
+                             label="Enable browser VPN interface")
+        for network in sorted(set(self._wireguard_networks),
+                              key=lambda network: (network.version, network.prefixlen, int(network.network_address))):
+            await probe._command([*local, f"-{network.version}", "route", "replace", str(network), "dev", name],
+                                 label="Route browser traffic only through WireGuard")
 
     async def _start_xray(self, outbound):
         self._directory = tempfile.TemporaryDirectory(prefix="zepuppeteer-browser-vpn-")
@@ -379,7 +388,8 @@ class VPNRoute:
         return getattr(self, "_probe_url", probe.DEFAULT_URL)
 
     async def _exit_ip(self, url, *, version=None):
-        _, output = await probe._command(self._trace_command(url, version=version), label="Verify VPN exit IP and DNS", timeout=self._timeout + 2)
+        _, output = await probe._command(self._trace_command(url, version=version), label="Verify VPN exit IP and DNS",
+                                        timeout=self._timeout + 2, redact=())
         match = re.search(r"^ip=([^\s]+)$", output, re.M)
         if match is None:
             raise NeedsAttention("The VPN verification endpoint did not report an exit IP.")
@@ -430,11 +440,14 @@ class VPNRoute:
             if code == 0:
                 raise NeedsAttention("VPN-loss test found working direct egress; navigation is blocked.")
         finally:
-            # Never leave a healthy tunnel disabled when a probe fails or is
-            # cancelled. Browser teardown still precedes namespace teardown.
-            restore = asyncio.create_task(probe._command(
-                [*self._sudo, self._ip, "-n", self.namespace, "link", "set", "dev", interface, "up"],
-                label="Restore VPN after fail-closed test"))
+            # Restore addresses and routes too, including when cancelled.
+            # Browser teardown still precedes namespace teardown.
+            if self.protocol == "wireguard":
+                restore = asyncio.create_task(self._configure_wireguard_interface())
+            else:
+                restore = asyncio.create_task(probe._command(
+                    [*self._sudo, self._ip, "-n", self.namespace, "link", "set", "dev", interface, "up"],
+                    label="Restore VPN after fail-closed test"))
             await _settle(restore)
         await self.check_connection()
         self.verification = {"exit_ip": exit_ip, "dns_verified": True, "fail_closed_verified": True}

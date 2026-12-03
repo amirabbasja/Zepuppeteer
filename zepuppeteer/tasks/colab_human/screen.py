@@ -79,6 +79,23 @@ class Frame:
     def contains(self, text, region=None):
         return bool(self.find_text(text, region))
 
+    def source_line_unchanged(self, previous, marker):
+        """Verify an already-read source line against fresh pixels after hover."""
+        if self.size != previous.size:
+            return False
+        from PIL import Image, ImageChops
+        # Include the complete remainder of the line, so added source text is
+        # not hidden by a crop limited to the marker. Exclude the gutter, whose
+        # newly visible Run icon can lower Tesseract's confidence in the marker.
+        region = (max(0, marker.left - 4), max(0, marker.top - 4),
+                  self.size[0], min(self.size[1], marker.top + marker.height + 4))
+        try:
+            with Image.open(previous.path) as before, Image.open(self.path) as after:
+                return ImageChops.difference(before.crop(region).convert('RGB'),
+                                            after.crop(region).convert('RGB')).getbbox() is None
+        except OSError:
+            return False
+
     def markers(self, marker):
         matches = []
         for line in self.lines:
@@ -139,13 +156,26 @@ class ScreenshotReader:
             ImageOps.autocontrast(image.convert('L').resize((size[0] * 2, size[1] * 2))).save(processed)
         process = await asyncio.create_subprocess_exec(self.command, str(processed), 'stdout', '-l', 'eng', '--psm', '11', 'tsv',
             env=self.environment, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        output = asyncio.create_task(process.communicate())
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), 20)
+            # Short waits keep subprocess exit notifications responsive while
+            # both output pipes drain, including on the full Colab screenshots.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 20
+            while not output.done():
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError('Local OCR did not finish within 20 seconds.')
+                await asyncio.wait({output}, timeout=min(1, remaining))
+            stdout, stderr = output.result()
         except BaseException:
             if process.returncode is None:
                 process.kill()
                 await process.wait()
             raise
+        finally:
+            output.cancel()
+            await asyncio.gather(output, return_exceptions=True)
         if process.returncode:
             raise NeedsAttention('Local OCR failed: ' + stderr.decode(errors='replace')[-500:])
         words = []

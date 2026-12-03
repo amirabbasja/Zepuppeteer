@@ -35,7 +35,7 @@ class ScheduleWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.state.start(self.job, NOW)
         self.args = SimpleNamespace(executable="/browser", no_install=True, no_trace=True,
                                     artifacts_dir=str(self.root / "artifacts"))
-        self.enterContext(patch("zepuppeteer.notifications._notify", AsyncMock(return_value=True)))
+        self.enterContext(patch("zepuppeteer.telegram.notifications._notify", AsyncMock(return_value=True)))
         async def direct_task(task, ctx):
             return await task(ctx)
         self.enterContext(patch("zepuppeteer.browser_safety.run_guarded_task", side_effect=direct_task))

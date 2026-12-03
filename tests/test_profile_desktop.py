@@ -150,8 +150,8 @@ class DesktopLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(command[0], "/viewer")
                 self.assertEqual(options["env"]["DISPLAY"], ":1")
                 self.assertNotEqual(os.environ["DISPLAY"], ":1")
-                self.assertIn("-AcceptClipboard=0", command)
-                self.assertIn("-SendClipboard=0", command)
+                self.assertIn("-AcceptClipboard=1", command)
+                self.assertIn("-SendClipboard=1", command)
         self.assertEqual(self.events[-3:], ["stop:/viewer", "stop:/wm", "stop:/Xvnc"])
 
 

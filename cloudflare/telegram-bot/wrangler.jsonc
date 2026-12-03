@@ -1,0 +1,18 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "zepuppeteer-telegram",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-03",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {
+    "enabled": false
+  },
+  "d1_databases": [
+    {
+      "binding": "FLEET_DB",
+      "database_name": "zepuppeteer-fleet",
+      "database_id": "423e3554-d710-4bc1-a577-718d6cfa5d23"
+    }
+  ]
+}

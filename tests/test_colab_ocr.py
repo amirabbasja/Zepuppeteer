@@ -99,6 +99,78 @@ class MatchingTests(ImageFixture, unittest.TestCase):
         self.assertEqual(frame.markers('::status'), [Box(180, 200, 190, 20)])
 
 
+class HoverSourceTests(ImageFixture, unittest.IsolatedAsyncioTestCase):
+    async def locate(self, change=None):
+        marker = Box(175, 170, 100, 28)
+        before = Frame(self.path, self.image.size, [Word('#config', marker, 99, (1, 1, 1))])
+        after_image = self.image.copy()
+        # A newly visible gutter control can make OCR omit the source marker.
+        draw = ImageDraw.Draw(after_image)
+        draw.ellipse((130, 168, 155, 193), fill='black')
+        if change:
+            change(draw)
+        after_path = self.root / 'hover.png'
+        after_image.save(after_path)
+        after = Frame(after_path, after_image.size, [])
+        controller = object.__new__(ColabOCR)
+        controller.frame = before
+        controller.find_cell = AsyncMock(return_value=marker)
+        controller.act = AsyncMock()
+        async def look():
+            controller.frame = after
+            return after
+        controller.look = look
+        return await controller.locate_cell_controls('#config'), controller, after
+
+    async def test_hover_recovers_ocr_omission_only_from_identical_source_pixels(self):
+        marker, controller, frame = await self.locate()
+        self.assertEqual(marker, Box(175, 170, 100, 28))
+        self.assertIs(controller.frame, frame)
+        self.assertEqual(controller.act.await_args.args[0]['action'], 'move')
+
+    async def test_changed_marker_or_trailing_source_prevents_clicks(self):
+        for x in (180, 400):
+            with self.subTest(x=x), self.assertRaisesRegex(NeedsAttention, 'no Run control was clicked'):
+                await self.locate(lambda draw: draw.rectangle((x, 175, x + 10, 185), fill='black'))
+
+    async def test_missing_screenshot_never_confirms_an_unchanged_line(self):
+        frame = Frame(self.root / 'missing.png', self.image.size, [])
+        self.assertFalse(frame.source_line_unchanged(self.frame, Box(175, 170, 100, 28)))
+
+    @unittest.skipUnless(all((ROOT / 'zepuppeteer/tasks/colab_human/src' / name).exists()
+                             for name in ('cell_run.png', 'cell_complete.png')),
+                         'Requires user-provided Colab reference images')
+    async def test_recorded_cleanup_hover_failure_reaches_fresh_completion(self):
+        # Cropped from the failed run: hovering exposed Run and made OCR omit
+        # #cleanup, although the source line itself had not changed.
+        fixtures = Path(__file__).parent / 'fixtures/colab_human'
+        marker = Box(88, 15, 66, 14)
+        before = Frame(fixtures / 'cleanup-before-hover.png', (800, 60),
+                       [Word('#cleanup', marker, 86, (1, 1, 1))])
+        after = Frame(fixtures / 'cleanup-after-hover.png', (800, 60), [])
+        visible = Frame(after.path, after.size, before.words)
+        controller = object.__new__(ColabOCR)
+        controller.browser = SimpleNamespace(act=AsyncMock())
+        controller.settings = {'notebook_url': 'https://colab.research.google.com/drive/test'}
+        controller.images = ButtonImages(ROOT / 'zepuppeteer/tasks/colab_human/src')
+        controller.reader = SimpleNamespace(directory=self.root,
+            capture=AsyncMock(side_effect=[after, visible, visible]))
+        controller.frame = before
+        controller.find_cell = AsyncMock(return_value=marker)
+        # Completion transitions are covered separately; use the real recorded
+        # pixels and supplied Run crop for marker recovery and the actual click.
+        controller.counter = Mock(side_effect=['8', '8', '9'])
+        controller.cell_state = Mock(side_effect=['running', 'complete'])
+        with patch('zepuppeteer.tasks.colab_human.ocr.asyncio.sleep', AsyncMock()):
+            result = await controller.run_cell('#cleanup', wait_for_completion=True)
+        self.assertEqual(result, 'completed')
+        self.assertEqual(controller.browser._ocr_cleanup_completed, controller.settings['notebook_url'])
+        self.assertEqual(controller.browser.act.await_args_list, [
+            call({'action': 'move', 'x': 121, 'y': 22}),
+            call({'action': 'click', 'x': 64, 'y': 21})])
+        controller.find_cell.assert_awaited_once_with('#cleanup')
+
+
 @unittest.skipUnless(all((ROOT / 'zepuppeteer/tasks/colab_human/src' / name).exists()
                         for name in ('cell_run.png', 'cell_error.png')),
                      'Requires user-provided Run button images')
@@ -347,6 +419,31 @@ class ResourceMenuTests(ImageFixture, unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(shutil.which('tesseract') or (ROOT / 'data/ocr/usr/bin/tesseract').exists(), 'Requires local Tesseract')
 class LocalOCRTests(ImageFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_ocr_kills_and_reaps_its_process(self):
+        started, cancelled = asyncio.Event(), asyncio.Event()
+        async def capture(path):
+            self.image.save(path)
+            return self.image.size
+        async def communicate():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        process = SimpleNamespace(returncode=None, communicate=communicate,
+                                  kill=Mock(), wait=AsyncMock())
+        reader = ScreenshotReader(SimpleNamespace(capture=capture), self.root / 'cancelled')
+        with patch('zepuppeteer.tasks.colab_human.screen.asyncio.create_subprocess_exec',
+                   AsyncMock(return_value=process)):
+            task = asyncio.create_task(reader.capture())
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        process.kill.assert_called_once()
+        process.wait.assert_awaited_once()
+        self.assertTrue(cancelled.is_set())
+
     async def test_real_ocr_reads_markers_from_local_pixels_without_an_api(self):
         draw = ImageDraw.Draw(self.image)
         font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf', 24)

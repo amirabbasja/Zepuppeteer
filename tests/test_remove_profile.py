@@ -217,7 +217,7 @@ class RemoveProfileCLITests(RemovalFixture, unittest.TestCase):
                     patch.dict(sys.modules, {'playwright': None, 'camoufox': None}), \
                     patch('zepuppeteer.cli.find_camoufox', side_effect=AssertionError('No browser lookup')), \
                     patch('zepuppeteer.cli.discover_profiles', side_effect=AssertionError('No account discovery')), \
-                    patch('zepuppeteer.telegram_bot.telegram_app_bot', side_effect=AssertionError('No listener')):
+                    patch('zepuppeteer.telegram.bot.telegram_app_bot', side_effect=AssertionError('No listener')):
                 main([command, self.folder.name, '--profiles-dir', str(self.root), '--browser', 'camoufox'])
             self.assertFalse(self.data.exists())
             self.assertTrue(self.manifest.is_file())

@@ -22,6 +22,7 @@ START = datetime(2026, 11, 26, 10, 40, tzinfo=UTC)
 class WorkflowWindowTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch("zepuppeteer.camoufox_browser._options", side_effect=lambda **options: options))
+        self.enterContext(patch("zepuppeteer.telegram.notifications._notify", AsyncMock(return_value=True)))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -39,7 +40,7 @@ class WorkflowWindowTests(unittest.IsolatedAsyncioTestCase):
         return load_schedule(self.path, [self.profile])[0]
 
     async def test_sign_in_skips_each_due_occurrence_once_across_restarts_and_resume(self):
-        send = self.enterContext(patch("zepuppeteer.notifications._notify", AsyncMock(return_value=True)))
+        send = self.enterContext(patch("zepuppeteer.telegram.notifications._notify", AsyncMock(return_value=True)))
         job = replace(self.job(), telegram_updates=TelegramUpdates(task_errors=False))
         other = replace(job, id="other", workflow=Workflow("daily", (Step("next", "other"), Step("clean", "other", always_run=True))))
         execute = AsyncMock(return_value={"success": False, "error": "Sign in manually.", "sign_in_required": True})
@@ -64,7 +65,7 @@ class WorkflowWindowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(send.await_count, 6)
 
     async def test_crash_after_workflow_sign_out_preserves_the_failure_and_every_skip(self):
-        send = self.enterContext(patch("zepuppeteer.notifications._notify", AsyncMock(return_value=True)))
+        send = self.enterContext(patch("zepuppeteer.telegram.notifications._notify", AsyncMock(return_value=True)))
         workflow = Workflow("session", (Step("start", "start"), Step("stop", "stop", always_run=True)))
         job = replace(self.job(), workflow=workflow, telegram_updates=TelegramUpdates(task_errors=False))
         self.enterContext(patch("zepuppeteer.runner.utcnow", return_value=START))

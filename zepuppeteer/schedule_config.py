@@ -292,6 +292,11 @@ def _unique_keys(pairs):
 
 def load_schedule(path: str | Path, profiles: list[Profile], config_dir: str | Path = "config") -> list[ScheduledJob]:
     """Validate the whole file before returning jobs for enabled assigned profiles."""
+    return _load_schedule(path, profiles, config_dir, _definition, _TASK_OPTIONS)
+
+
+def _load_schedule(path, profiles, config_dir, definition, task_options):
+    """Shared scheme assignments and overrides for both scheduler formats."""
     path = Path(path).expanduser().resolve()
     try:
         data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
@@ -315,7 +320,7 @@ def load_schedule(path: str | Path, profiles: list[Profile], config_dir: str | P
         if not tasks:
             raise ValueError(f"Scheme {name} requires at least one task.")
         for task_id, raw in tasks.items():
-            _definition(task_id, raw, zone, config_dir)
+            definition(task_id, raw, zone, config_dir)
     jobs = []
     for profile in profiles:
         if profile.name not in assignments:
@@ -332,7 +337,7 @@ def load_schedule(path: str | Path, profiles: list[Profile], config_dir: str | P
         if missing := set(overrides) - set(scheme["tasks"]):
             raise ValueError(f"Unknown task overrides for {profile.name}: {', '.join(sorted(missing))}")
         for task_id, base in scheme["tasks"].items():
-            override = _object(overrides.get(task_id, {}), f"override {task_id}", _TASK_OPTIONS)
+            override = _object(overrides.get(task_id, {}), f"override {task_id}", task_options)
             merged = dict(base)
             if "type" in override and override["type"] != base.get("type"):
                 for key in _TIMING:
@@ -349,7 +354,7 @@ def load_schedule(path: str | Path, profiles: list[Profile], config_dir: str | P
                 base_params = _object(base.get("params", {}), f"workflow params for {task_id}")
                 override_params = _object(override["params"], f"workflow params override for {task_id}")
                 merged["params"] = {**base_params, **override_params}
-            recurrence, workflow, task_enabled = _definition(task_id, merged, zone, config_dir)
+            recurrence, workflow, task_enabled = definition(task_id, merged, zone, config_dir)
             if enabled and profile.enabled and task_enabled:
                 jobs.append(ScheduledJob(str(path), profile, name, task_id, recurrence, workflow, telegram_updates))
     return jobs
