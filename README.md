@@ -1,7 +1,7 @@
 # Zepuppeteer
 
-Zepuppeteer runs reusable **Python + Playwright driver workflows in persistent
-Camoufox profiles**. Each account keeps its own cookies and website sessions.
+Zepuppeteer runs reusable Python workflows in persistent Camoufox profiles.
+Each account keeps its own cookies and website sessions.
 The runner opens one profile, executes its ordered tasks, records results, and
 closes the browser before continuing. `colab_driver*` workflows use Camoufox's
 Firefox build and Playwright; `colab_human*` workflows use normal Camoufox
@@ -10,8 +10,9 @@ All browser sessions use visible windows on your desktop or VNC display.
 
 ## Quick start
 
-Requires Python 3.10+ and a normal desktop user account. Run these commands from
-the repository root:
+Requires Python 3.10+ and a normal desktop user account. Cloudflare bot setup is
+optional and described under [Telegram bot on Cloudflare](#telegram-bot-on-cloudflare).
+Run these commands from the repository root:
 
 ```bash
 # Native dependencies, including WireGuard VPN checks (Ubuntu/Debian).
@@ -22,35 +23,76 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 python -m pip install -e .
-python -m zepuppeteer install
+./zep install
 python -m camoufox fetch
 
 mkdir -p profiles/account-1/src profiles/account-2/src
 cp examples/profile.toml profiles/account-1/profile.toml
 cp examples/profile.toml profiles/account-2/profile.toml
 
-# Inspect exactly which profiles and tasks would run.
-python -m zepuppeteer --profiles-dir ./profiles --dry-run
+# Prepare a Camoufox account and log in using its normal browser window.
+./zep createProfile account-1 --browser camoufox
 
-# Execute the local demo in your desktop or VNC session.
-python -m zepuppeteer --profiles-dir ./profiles --task examples/demo_task.py
+# After configuring the account notebook and installing the human extra/OCR,
+# inspect the human workflow without starting it.
+./zep run --workflow colab_human --profile account-1 --dry-run
 
 # Inspect persisted results.
-python -m zepuppeteer history
+./zep history
 ```
 
-The app install command creates or updates `data/runs.sqlite` in the checkout.
-The scheduler, Telegram, history, and profile recovery find that same file from
-any working directory. Reinstalling preserves existing runs, schedules, and pauses.
-The scheduler service installer runs this database setup automatically.
+The app install command creates or updates `data/runs.sqlite` without contacting
+Cloudflare or Telegram. Local schedulers, history, and profile recovery find the
+database from any working directory. Reinstalling preserves existing runs,
+schedules, and pauses. Add `--cloudflare-bot` only when you also want to reuse or
+deploy the Cloudflare Telegram bot. The scheduler service installer uses the
+default database-only setup automatically.
 For a wheel installation outside a checkout, the database lives in
 `$XDG_STATE_HOME/zepuppeteer/runs.sqlite`, which defaults to
-`~/.local/state/zepuppeteer/runs.sqlite`.
+`~/.local/state/zepuppeteer/runs.sqlite`. Cloudflare deployment requires the
+Worker source files supplied by this checkout.
 
 Alternatively, use `uv sync --locked --link-mode copy`, then `uv run zepuppeteer install`.
 Prefix further Python commands with `uv run`.
 `uv.lock` pins dependencies. Python 3.10 uses `tomli` for TOML parsing; newer
 Python versions use the built-in `tomllib`.
+
+### Everyday commands with `./zep`
+
+Use `./zep` as the shortcut for `python -m zepuppeteer`. It selects the project's
+`.venv/bin/python` automatically, including when your shell's `python` points to
+Conda or another environment. Activation is optional for these commands.
+The environment must already be installed; human workflows need the `human`
+extra (`uv sync --locked --extra human --link-mode copy`).
+
+For an existing account named `acc5`, preview and start Colab with:
+
+```bash
+./zep run --workflow colab_human --profile acc5 --dry-run
+./zep run --workflow colab_human --profile acc5
+```
+
+Other everyday commands use the same shortcut. Replace `acc5` with your profile
+folder name when using another account:
+
+```bash
+./zep openProfile acc5
+./zep vpnCheck acc5 --timeout 30
+./zep history
+./zep --help
+```
+
+If an earlier failure paused the profile, resolve the reported issue, then clear
+the pause before retrying. A successful `vpnCheck` does not clear it automatically:
+
+```bash
+./zep resume-profile acc5
+./zep run --workflow colab_human --profile acc5
+```
+
+The launcher runs from the repository root. If you invoke it by its full path
+from another directory, relative path arguments also resolve from the repository
+root.
 
 If `python -m camoufox fetch` reports `No module named camoufox`, check the
 interpreter: the Cloudspace/Conda `python` is separate from this repository's
@@ -59,8 +101,8 @@ from the repository root:
 
 ```bash
 .venv/bin/python -m camoufox fetch
-.venv/bin/python -m zepuppeteer createProfile PROFILE --browser camoufox
-.venv/bin/python -m zepuppeteer openProfile PROFILE
+./zep createProfile PROFILE --browser camoufox
+./zep openProfile PROFILE
 ```
 
 If `.venv` has not been installed yet, run `uv sync --locked` first. Install
@@ -99,7 +141,7 @@ session/crash restoration while retaining cookies and saved logins.
 All Camoufox profile launches allow first-party and third-party cookies and enable
 service workers so Colab can display output from its separate output domain.
 Close an already-open window and reopen it to use an updated manual launcher.
-Use `.venv/bin/python -m zepuppeteer openProfile PROFILE --browser camoufox` if
+Use `./zep openProfile PROFILE --browser camoufox` if
 your shell's `python` still points to another environment.
 
 `openProfile` defaults to Camoufox; use `--browser brave` for manual Brave logins.
@@ -108,6 +150,337 @@ prepares a separate manual Brave profile; use `--browser camoufox` for Colab.
 A schedule can contain both automation modes; `--executable` selects Camoufox
 for both. Linux browser processes inherit the
 desktop environment and use system GNOME schemas when available.
+
+## Telegram bot on Cloudflare
+
+The central bot is [@Zepuppeteerbot](https://t.me/Zepuppeteerbot). It runs on
+Cloudflare Workers independently of this VPS. Source code lives in
+`cloudflare/telegram-bot/` and is deployed from this checkout. The current bot
+supports `/start`, `/help`, `/helpp`, `/ping`, machine and scheduler status,
+start/stop/restart commands, saved schedule summaries, and recent history.
+This machine is registered as `lightning-acc0`, with scheduler `pearl_worker`.
+
+The current Worker address is
+<https://zepuppeteer-telegram.zepuppeteer-telegram.workers.dev>.
+Its public `/healthz` endpoint reports readiness without exposing credentials.
+The Worker verifies Telegram's webhook secret and replies only to the configured
+chat. Immediate replies use Telegram webhook responses. Delayed command results
+use the bot token stored as a Cloudflare Worker secret. D1 stores machine
+registrations, hashed access keys, command receipts, and reported summaries.
+Observability is disabled and the code does not log messages or secrets.
+Machine agents store only their own access key, without Cloudflare deployment
+credentials, the fleet administration key, or the Telegram bot token.
+
+### Optional installation and automatic deployment
+
+Plain `./zep install` sets up only the local database. To also provision the bot,
+complete these one-time prerequisites and use `--cloudflare-bot`:
+
+1. Create or sign into a [Cloudflare account](https://dash.cloudflare.com/).
+   Node.js/npm are needed on the deployment machine when creating the Worker.
+2. Use the existing Telegram bot. If creating a new bot, open
+   [@BotFather](https://t.me/BotFather) in Telegram, send `/newbot`, and follow its
+   prompts to receive the bot token. Telegram account creation is this manual
+   step; the installer provisions its Cloudflare hosting afterward.
+3. Put the existing token and the numeric authorized chat ID in the
+   repository-root `.env` (or set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in
+   the environment). Open the bot in Telegram and press Start before activation:
+
+   ```dotenv
+   telegram_bot_token="YOUR_EXISTING_BOT_TOKEN"
+   telegram_chat_id="YOUR_NUMERIC_CHAT_ID"
+   ```
+
+   If the chat ID is unknown and no webhook is configured yet, send `/start`
+   to the bot, run `python3 scripts/cloudflare_telegram.py chat-id`, and use the
+   numeric ID it prints. The command reads pending updates without consuming
+   them. It does not remove an existing webhook.
+4. Authorize Cloudflare deployment. On a VPS, run the following and open the
+   printed approval link on your phone or personal computer:
+
+   ```bash
+   npx wrangler@4.170.0 login --device --browser=false
+   npx wrangler@4.170.0 whoami
+   ```
+
+5. From the repository root, opt into Cloudflare setup:
+
+   ```bash
+   ./zep install --cloudflare-bot
+   ```
+
+`install --cloudflare-bot` initializes the application database, checks Telegram's
+webhook and the Worker's readiness, and reuses a healthy existing deployment. When hosting
+is missing, it installs the pinned Wrangler dependencies, prepares secret
+bindings, deploys the Worker, waits for HTTPS, verifies access controls, registers
+the webhook and command menu, and sends a startup message. Pending Telegram
+updates are preserved. An unrelated webhook is left unchanged and reported for
+explicit migration. Reinstalling does not publish local code changes over a
+healthy deployment; use the update procedure below.
+
+A new hostname can take several minutes to become ready over HTTPS. If the
+readiness wait expires, rerun `./zep install --cloudflare-bot`. If credentials or
+Cloudflare access are missing, the installer prints the needed setup step and
+keeps the initialized local database. Plain `./zep install` needs neither
+Cloudflare access nor Telegram credentials. Cloudflare deployment requires a
+source checkout.
+
+After activation, `data/telegram-cloudflare.json` records the Worker URL and a
+hash identifying the bot. Local workflows and schedulers use this record to
+avoid starting a competing `getUpdates` poller. Existing notification delivery
+remains available. That bot-install option does not install machine agents; use the separate
+registration and agent-service steps below when connecting schedulers.
+
+### Connecting scheduler machines over REST
+
+Agents initiate outbound HTTPS requests every five seconds by default. There
+are no WebSockets or inbound listening ports on scheduler machines. Each agent
+runs independently of its configured scheduler services and continues polling
+when those schedulers are stopped. A machine is shown offline after 45 seconds
+without a heartbeat. Scheduler states such as `inactive`, `failed`, or
+`activating (auto-restart)` are reported separately from machine connectivity.
+
+On the Cloudflare deployment machine, create/reuse fleet storage and deploy its
+API once (also use this command when adding D1 schema migrations):
+
+```bash
+python3 scripts/cloudflare_telegram.py deploy-fleet
+```
+
+For this machine's existing service, register its identity and allowlisted
+scheduler. This writes private `data/telegram-agent.json` with permissions 0600;
+repeating registration preserves its key and adds or updates the named scheduler:
+
+```bash
+python3 scripts/cloudflare_telegram.py register-machine --url https://zepuppeteer-telegram.zepuppeteer-telegram.workers.dev --machine lightning-acc0 --scheduler pearl_worker --service zepuppeteer-scheduler.service --schedule schedules/pearl_worker.json
+
+# Run a single heartbeat/command cycle before enabling the background service.
+./zep agent --once
+.venv/bin/python scripts/install_agent_service.py --install
+```
+
+Registration points at an existing systemd service; it does not create, start,
+change, or repair that scheduler. Use `--system-service` when the configured
+scheduler is a system service rather than the default user service. An agent
+needs the local permissions required to control that service.
+
+The agent service is `zepuppeteer-agent.service`. It is enabled in the user's
+service manager with lingering, starts at boot, and restarts after a crash. On
+Lightning Studios, installation also preserves existing startup-hook contents
+and adds a block to restore the enabled agent service after a Studio restart.
+Disabling the service prevents that block from starting it again.
+
+```bash
+systemctl --user status zepuppeteer-agent.service
+journalctl --user -u zepuppeteer-agent.service -f
+python3 scripts/cloudflare_telegram.py machines --url https://zepuppeteer-telegram.zepuppeteer-telegram.workers.dev
+```
+
+To test the full queue/agent/result path without starting or stopping a scheduler:
+
+```bash
+python3 scripts/cloudflare_telegram.py queue-status --url https://zepuppeteer-telegram.zepuppeteer-telegram.workers.dev --machine lightning-acc0 --scheduler pearl_worker
+```
+
+Use `/requests lightning-acc0` in Telegram to see completion. Do not run a second
+`agent --once` while its background service is running; a local lock prevents
+two consumers from executing commands against the same configuration.
+
+For another machine, create a registration with a different machine ID and a
+separate config destination under ignored `data/`. Supply absolute schedule and
+state-database paths belonging to the target machine, for example:
+
+```bash
+python3 scripts/cloudflare_telegram.py register-machine --url https://zepuppeteer-telegram.zepuppeteer-telegram.workers.dev --machine vps-b --scheduler daily --service zepuppeteer-session-scheduler.service --schedule /opt/Zepuppeteer/schedules/daily.json --state-db /opt/Zepuppeteer/data/runs.sqlite --config data/agents/vps-b.json
+```
+
+Transfer only that private agent config to the target machine, preserve 0600
+permissions, and run its agent-service installer there with `--config PATH`.
+Keep fleet administration and deployment credentials on the deployment machine.
+Repeat registration with another scheduler ID to add a service to the same
+agent; up to 16 scheduler services can be configured per machine. Restart the
+agent after changing its configuration. Each machine needs its own registration
+and key; do not reuse one machine's config on another machine.
+
+To revoke a machine immediately:
+
+```bash
+python3 scripts/cloudflare_telegram.py revoke-machine --url https://zepuppeteer-telegram.zepuppeteer-telegram.workers.dev --machine lightning-acc0
+```
+
+Revocation rejects its future polls and expires pending commands. To replace a
+key, repeat the full registration command with `--rotate-key`, transfer the
+updated config if needed, and restart that agent service.
+
+### Controlling schedulers in Telegram
+
+| Telegram command | One-line explanation |
+| --- | --- |
+| `/machines` | Show registered machines, online/offline state, and last heartbeat. |
+| `/schedulers [MACHINE]` | List scheduler services and their last reported state. |
+| `/status [MACHINE [SCHEDULER]]` | Show machine connectivity and actual service status. |
+| `/start_scheduler MACHINE SCHEDULER` | Queue a start for an allowlisted scheduler service. |
+| `/stop_scheduler MACHINE SCHEDULER` | Queue a stop for an allowlisted scheduler service. |
+| `/restart_scheduler MACHINE SCHEDULER` | Queue one scheduler restart. |
+| `/refresh MACHINE SCHEDULER` | Request a fresh service-status result through the agent. |
+| `/requests [MACHINE]` | Show the ten most recent commands and their results. |
+| `/schedules MACHINE [SCHEDULER]` | Show saved profile/task schedule summaries reported by the agent. |
+| `/active_schedules MACHINE [SCHEDULER]` | Alias for the saved schedule summary. |
+| `/upcoming MACHINE [SCHEDULER]` | Show saved next-run times from the reported schedule summary. |
+| `/history MACHINE [SCHEDULER]` | Show recent reported scheduler attempts. |
+| `/report PROFILE [SCHEME] [TASK] [days=N] [machine=ID] [scheduler=ID]` | Report saved trainer heartbeats, task errors, VPN errors, uptime, and latest state; defaults to seven days. |
+
+For the current registration, use `/status lightning-acc0 pearl_worker`,
+`/refresh lightning-acc0 pearl_worker`, `/start_scheduler lightning-acc0 pearl_worker`, or
+`/stop_scheduler lightning-acc0 pearl_worker`. Commands target both a machine and a
+scheduler ID, not a shell command or a service name supplied by Telegram.
+
+The bot first acknowledges that a command was queued, then posts its actual
+result after agent execution. Commands expire after five minutes, and old
+start/stop/restart messages are rejected. Telegram update IDs deduplicate command
+creation. Cloudflare allows one claimed command per machine at a time. The
+agent keeps a separate, private SQLite receipt journal; lost responses retry the
+receipt, and an agent crash during execution is reported as uncertain rather
+than automatically replaying the operation. A lost Telegram send acknowledgement
+can result in a repeated notification, but does not rerun the scheduler command.
+
+Schedule/history summaries are read from the configured local database in
+read-only mode. Reports contain bounded profile/task identities, times, and
+states. They omit task parameters, credentials, raw logs, and task outputs.
+These queries do not execute jobs, recover checkpoints, or generate new plans.
+
+### Trainer heartbeats and reports
+
+Trainers send Telegram messages using a **separate sender bot**, currently
+`@pinacclePinappleTestBot`, addressed directly to `@Zepuppeteerbot`. Enable
+**Bot-to-Bot Communication Mode** for both bots in BotFather. A trainer using
+Zepuppeteer's own token sends outgoing messages as Zepuppeteer; those messages
+do not arrive as incoming trainer updates. See
+[Telegram's bot-to-bot documentation](https://core.telegram.org/api/bots/bot-to-bot).
+
+Allow the sender and deploy the receiver/database migration:
+
+```bash
+python3 scripts/cloudflare_telegram.py configure-trainers --bot-username @pinacclePinappleTestBot
+python3 scripts/cloudflare_telegram.py deploy-fleet
+python3 scripts/cloudflare_telegram.py encode-account --profile acc5 --scheme daily_colab
+```
+
+The account field is standard UTF-8 Base64 of `profilename::scheme::`, including
+the trailing `::`. Base64 identifies the account; Telegram's verified sender
+identity determines whether its messages are accepted. The receiver also accepts
+unpadded Base64 and the URL-safe alphabet. Use one of these message formats:
+
+```text
+Heartbeat | account: <BASE64_ACCOUNT> | Uptime: <UPTIME> | <STATUS>
+ERROR | account: <BASE64_ACCOUNT> | Msg: <ERROR>
+VPN ERROR | account: <BASE64_ACCOUNT> | Msg: <ERROR>
+```
+
+The status format also accepts the spelling `accnount` from the original trainer
+format. Uptime is retained as reported text; cumulative uptime samples are not
+summed. Telegram update IDs deduplicate repeated deliveries. D1 stores profile,
+scheme, task, message type, uptime/status or error, timestamps, and a scheduler
+run ID when its execution window can be identified. Delayed updates do not
+replace newer reported state. This trainer telemetry does not change the
+scheduler's execution result or start/stop tasks.
+
+Agents publish public task identities and execution windows with their regular
+status snapshots. Accounts with several candidate tasks use a uniquely running
+task; otherwise the receiver alerts the main user and does not guess. An optional
+task in the third decoded field, `profile::scheme::task`, can disambiguate tasks.
+Decoding failures and unknown/ambiguous accounts send an alert without changing
+task statistics. Task errors and VPN errors also notify the main configured
+Telegram chat. Failed alerts remain in a durable outbox and retry on subsequent
+trainer messages or agent polls. The receiver never replies to the trainer bot
+or allows it to execute scheduler commands.
+
+Examples in the main user's Telegram chat:
+
+```text
+/report acc5
+/report acc5 daily_colab
+/report acc5 daily_colab notebook days=1
+/report acc5 daily_colab notebook days=7 machine=lightning-acc0 scheduler=pearl_worker
+```
+
+Reports show heartbeat/error/VPN-error counts, the latest trainer state and
+message time, the latest heartbeat's uptime, and the number of distinct matched
+scheduler runs. Use a numeric sender ID with `configure-trainers --bot-id ID`
+instead of, or in addition to, its username. Sender configuration replaces the
+allowlist; repeat either option to allow several bots. No sender bot token is
+stored by Zepuppeteer. Restart existing agents after updating their Python code
+so they publish task identities for the new receiver.
+
+### Updating the deployed bot
+
+| Change | File to edit |
+| --- | --- |
+| Replies, help text, or command behavior | `cloudflare/telegram-bot/src/index.js` |
+| Commands shown in Telegram's command menu | The `commands` list in `scripts/cloudflare_telegram.py` |
+| Worker name, runtime compatibility, or hosting configuration | `cloudflare/telegram-bot/wrangler.jsonc` |
+
+After editing Worker code, run these commands from the repository root:
+
+```bash
+npm --prefix cloudflare/telegram-bot test
+npm --prefix cloudflare/telegram-bot run check
+npm --prefix cloudflare/telegram-bot run deploy
+python3 scripts/cloudflare_telegram.py verify --url https://zepuppeteer-telegram.zepuppeteer-telegram.workers.dev
+python3 scripts/cloudflare_telegram.py info
+```
+
+Editing a local file does not update the live bot until `deploy` succeeds.
+Deployment retains the existing secret bindings and webhook. Routine code
+updates do not need `prepare` or `activate`. The VPS can be stopped after
+publishing; the deployed bot continues to run on Cloudflare.
+
+When adding or renaming commands, update both the Worker handler and the menu
+list, deploy the Worker, then refresh Telegram's menu with:
+
+```bash
+python3 scripts/cloudflare_telegram.py activate --url https://zepuppeteer-telegram.zepuppeteer-telegram.workers.dev
+```
+
+`activate` verifies the endpoint before registering it, preserves pending
+updates, and sends a startup message. Also run it if the Worker hostname changes
+or after replacing the Telegram token. Use the URL printed by your deployment
+when installing under another account.
+
+### Changing credentials or the authorized chat
+
+Update the repository-root `.env` or the corresponding environment variables,
+then refresh the secret bindings and activate the bot:
+
+```bash
+python3 scripts/cloudflare_telegram.py prepare
+npm --prefix cloudflare/telegram-bot run deploy -- --secrets-file .secrets.json
+python3 scripts/cloudflare_telegram.py activate --url https://zepuppeteer-telegram.zepuppeteer-telegram.workers.dev
+```
+
+Preparation preserves the existing webhook and fleet administration secrets,
+and writes them alongside the bot token, authorized chat ID, and bot username to
+ignored `cloudflare/telegram-bot/.secrets.json` with owner-only permissions.
+Deployment uploads those values as Worker secrets. Keep the original local
+`.env` or environment configuration for deployment and token rotation. `node_modules/`, `.wrangler/`, and
+local `.dev.vars` files are ignored by Git as well.
+
+### Checking or troubleshooting the bot
+
+- Send `/ping` or `/help` to the bot from the configured Telegram chat.
+- Run `python3 scripts/cloudflare_telegram.py info` to see the active webhook,
+  pending updates, and the last delivery error.
+- Run the `verify --url` command above to check health, authorized replies, and
+  rejection of other chats and unauthenticated requests. This does not change
+  Telegram configuration or send a test message.
+- For an expired Cloudflare login, repeat the device-login command above.
+- To restore missing hosting, rerun `./zep install --cloudflare-bot`.
+- Local polling cannot run for the same token while its webhook is active. The
+  installed Cloudflare record keeps automatic local listeners disabled.
+
+For local Worker development, `npm --prefix cloudflare/telegram-bot run dev`
+starts the runtime. Set the prepared bindings in an ignored
+`cloudflare/telegram-bot/.dev.vars` dotenv file for authorized local replies.
 
 ## Moving this codebase to a server
 
@@ -133,8 +506,8 @@ display is insufficient. The runner does not offer headless mode.
 ```bash
 python -m zepuppeteer run --workflow colab_driver --profile acc-5 --dry-run
 python -m zepuppeteer run --workflow colab_driver --profile acc-5
-python -m zepuppeteer schedule --dry-run
-python -m zepuppeteer schedule --once --no-install
+python -m zepuppeteer session_scheduler --dry-run
+python -m zepuppeteer session_scheduler --once --no-install
 ```
 
 Account configuration stays under `[profile.platforms.colab]`, including
@@ -211,7 +584,8 @@ config/
 examples/
   profile.toml                 # Optional profile metadata template
   demo_task.py                 # Original single-file task example
-  schedule.json                # JSON schemes and per-profile schedule overrides
+  schedule.json                # Session scheduler schemes and per-profile overrides
+  auto_schedule.json           # Auto scheduler daily budgets and allowed windows
   colab_driver_session_schedule.json   # Schedule a bounded Colab session
   colab_human_session_schedule.json # Schedule a screenshot-based Colab session
 zepuppeteer/
@@ -222,16 +596,27 @@ zepuppeteer/
   profiles.py                  # Browser data discovery and profile selection
   workflows.py                 # Workflow schema and task module resolution
   schedule_config.py           # JSON schedule validation and timezone-aware recurrence
-  scheduler.py                 # Persistent due times and concurrent profile scheduling
+  session_scheduler.py         # Persistent due times and concurrent session scheduling
+  scheduler.py                 # Compatibility import for session_scheduler
+  auto_schedule_config.py      # Daily minute ranges and allowed activity windows
+  auto_scheduler.py            # Complete saved daily plans and restart recovery
+  schedule_management.py       # Remove saved scheduling state and support fresh plans
   schedule_worker.py           # Isolated scheduled browser/desktop worker
   profile_desktop.py           # Profile display assignments and on-demand VNC lifecycle
   camoufox_browser.py          # Camoufox discovery, Firefox launch config, VPN options
   brave.py                     # Brave lookup and native profile/network helpers
-  runner.py                    # Workflow and legacy task execution
+  runner.py                    # Workflow and single-file task execution
   desktop.py                   # Native Camoufox, X11 window focus, screenshots, mouse/keyboard
-  notifications.py             # Telegram alerts for NeedsAttention failures
   state.py                     # SQLite history and read-only queries
   profile_transfer.py          # Existing verified profile import/export logic
+  telegram/
+    __init__.py                # Telegram integration package
+    bot.py                     # Listener ownership, polling, and schedule/status replies
+    commands.py                # Durable /run, /stop, and /requests workflow commands
+    notifications.py           # Bot credentials, alerts, and scheduler startup warnings
+    cloudflare.py              # Cloudflare installer and local polling exclusion record
+    agent.py                   # Authenticated REST polling, durable receipts, and local scheduler control
+    schedule_display.py        # Readable dates, time ranges, durations, and statuses
   websites/
     demo.py                    # Selectors and interactions for the local demo
     colab.py                   # Colab navigation, readiness, and access checks
@@ -254,7 +639,9 @@ zepuppeteer/
       src/                     # User-provided button and status PNG reference images
     kaggle/
       open_notebook.py         # Verify a notebook's account, name, and session
-scripts/                       # Profile transfer and password utility entry points
+cloudflare/telegram-bot/        # Cloudflare webhook and fleet REST API, pinned tools, and tests
+  migrations/                  # Versioned D1 fleet registry and command schema
+scripts/                       # Cloudflare bot setup, scheduler installation, profile transfer, and utilities
 src/utils.py                   # Existing AES-GCM password helpers used by scripts
 profiles/                      # Account metadata and separate browser data; ignored by Git
 schedules/                     # Local JSON schedules; ignored by Git
@@ -276,7 +663,7 @@ working directory, supply the appropriate directory/path flags.
 
 ### Camoufox profiles for Colab workflows
 
-Driver runs, schedules, and legacy Playwright tasks store each account in
+Driver runs, schedules, and single-file tasks store each account in
 `profiles/<id>/camoufox/` and read the same `profiles/<id>/profile.toml` manifest.
 Use `createProfile PROFILE --browser camoufox` for the initial login and
 `openProfile PROFILE` to renew it. `profiles --browser camoufox`
@@ -495,7 +882,7 @@ Use `brave://version` to check the active **Profile Path**, or Brave Settings �
 Brave's desktop keyring so imported cookies and saved sessions remain readable;
 Playwright's basic password store and mock keychain defaults are filtered out.
 
-Two older layouts remain supported:
+Additional manual profile layouts are supported:
 
 - **Flat isolated:** each immediate folder directly contains Brave's `Local State`
   and `Default`/`Profile N`, or is empty. Adding metadata to an initialized flat
@@ -630,9 +1017,213 @@ outcome before repeating the action. The runner cannot infer whether a website
 committed an operation before a connection failed. A timeout cancels the task's
 Python coroutine; it cannot undo an action already accepted by a website.
 
-## Scheduler configuration
+## Choosing a scheduler
 
-Give the scheduler a **JSON file** containing named `schemes` and `profiles`
+| Command | Purpose |
+| --- | --- |
+| `session_scheduler` | Run explicit daily/weekly sessions or repeated task intervals. |
+| `auto_scheduler` | Choose a daily activity budget for each profile/task, plan all sessions inside allowed windows, and execute the saved day. |
+
+`schedule` remains an alias for `session_scheduler`. Existing JSON files, default
+`schedules/schedule.json`, and saved recurrence/checkpoint state continue to work.
+Both schedulers use visible Camoufox workers and share the application database
+and exclusive scheduler lock. Run one scheduler at a time per database.
+
+At startup, both schedulers print a warning listing selected paused profiles and
+their saved reasons, and send the same warning to the configured Telegram chat.
+Each profile appears once even when it has multiple tasks. These startup warnings
+also apply to `--once` and are sent independently of the schedule's per-task
+`telegram_updates` settings. Telegram delivery is best effort; missing credentials
+or delivery errors are reported in the CLI. `--dry-run` sends no Telegram warning.
+Resolve the listed issues, then use `./zep resume-profile PROFILE` to allow future
+tasks. The startup warning leaves pauses and saved schedules in place.
+
+### Discontinuing a schedule
+
+`discontinue-schedule` removes a configuration's saved scheduling data so you can
+edit its JSON and create a fresh schedule effective today. Stop the scheduler
+first with Ctrl+C, or stop its systemd service, then preview and apply removal
+using the same config path used to start it:
+
+```bash
+./zep discontinue-schedule --schedule schedules/pearl_worker.json --dry-run
+./zep discontinue-schedule --schedule schedules/pearl_worker.json
+```
+
+The command removes that file's saved daily plans, due times, retry/resume
+progress, Telegram schedule definitions, scheduling notices, and any disable
+marker left by the earlier implementation. It preserves execution history,
+profile pauses, shared rate limits, and other configurations. The file remains
+available for editing. Start normally afterward; a resume command is unnecessary:
+
+```bash
+./zep auto_scheduler --schedule schedules/pearl_worker.json --no-install
+```
+
+Alternatively, use **`--overrun`** with either scheduler to replace the old saved
+state and start a fresh schedule in one command:
+
+```bash
+./zep auto_scheduler --schedule schedules/pearl_worker.json --overrun --dry-run
+./zep auto_scheduler --schedule schedules/pearl_worker.json --overrun --no-install
+./zep session_scheduler --schedule schedules/schedule.json --overrun --no-install
+```
+
+The replacement uses the current JSON and today's date, keeping the configured
+allowed time windows. Auto scheduling validates a complete replacement before
+atomically removing the previous plan and saving the new one. A fresh plan may
+schedule work again even if an earlier plan already completed it. Removal covers
+the entire config path, including profiles excluded by selection filters.
+
+`--dry-run --overrun` previews a fresh unsaved plan without deleting any data.
+Both replacement methods use the scheduler's database lock and refuse to replace
+state while another scheduler is running against that database. Use `--state-db
+PATH` for a custom database. Ordinary restarts without `--overrun` continue to
+reuse saved daily plans. Use `--overrun` when edited JSON should replace a
+saved plan immediately.
+
+## Auto scheduler configuration
+
+Copy `examples/auto_schedule.json` to `schedules/auto_schedule.json` and replace
+the example profile names with your profile folder names. Its `schemes`,
+`profiles`, `overrides`, `enabled`, workflow parameters, and `telegram_updates`
+work like the session scheduler's configuration. Each task entry declares a
+session workflow, an inclusive integer minute range, and an allowed clock window:
+
+```json
+{
+  "timezone": "UTC",
+  "schemes": {
+    "daily": {
+      "tasks": {
+        "notebook": {
+          "workflow": "colab_human_session",
+          "daily_minutes": [120, 180],
+          "parts": 3,
+          "start_time": "08:00",
+          "stop_time": "18:00"
+        }
+      }
+    }
+  },
+  "profiles": {
+    "account-1": {"scheme": "daily"},
+    "account-2": {
+      "scheme": "daily",
+      "overrides": {
+        "notebook": {
+          "daily_minutes": [90, 120],
+          "parts": 2,
+          "start_time": "12:00",
+          "stop_time": "22:00"
+        }
+      }
+    }
+  }
+}
+```
+
+For each local calendar day, `auto_scheduler` independently samples the total
+minutes for every enabled profile/task. Set `"parts": N` on a scheme task or in
+a profile's task override to split that daily budget into N sessions. The
+allowed start/stop window is divided into N equal sections, and one session is
+placed randomly inside each section. Budget and window lengths are divided as
+evenly as whole minutes allow, with leftover minutes assigned to earlier parts.
+For example, `[120, 120]` with `"parts": 3` between `08:00` and `20:00` runs
+40 minutes in each of `08:00–12:00`, `12:00–16:00`, and `16:00–20:00`.
+
+Every part runs the **complete workflow**, from startup through cleanup, with
+its own run ID, checkpoint, status, and cutoff. A task failure in one part does
+not suppress later parts; profile pauses still require manual attention. Omitting
+`parts` (or setting it to `1`) keeps the existing single-session behavior.
+Different tasks for the same profile or browser data never overlap; simultaneous
+profiles also respect `--max-concurrent` (default 2). Tasks with narrow windows
+are placed before flexible ones. If the sampled budgets cannot fit, planning
+fails before starting work; it does not reduce budgets to make them fit.
+
+Minute ranges must satisfy `1 <= minimum <= maximum <= 1440`; `[120, 120]`
+chooses a fixed two-hour budget. The maximum must fit the allowed window.
+`parts` must be a positive integer no greater than the minimum daily minutes,
+so every session receives at least one minute. `daily_minutes` is the total
+across all parts, not the duration of each part.
+Windows use `HH:MM`, stay within one day, and require start before stop. `24:00`
+is accepted as the stop time for midnight. All schemes use the top-level IANA
+timezone. Daylight-saving days use actual elapsed minutes; nonexistent boundary
+clock times are rejected instead of moving a session outside its window.
+
+Use a workflow containing a `wait_until_stop = true` step so it stays active
+until the planned cutoff, such as `colab_human_session`. One-shot workflows are
+rejected. The existing `colab_driver_session` workflow is also supported under
+the Colab driver exception. Shutdown steps marked `always_run = true` can finish
+cleanup after the cutoff, as in the session scheduler.
+
+```bash
+mkdir -p schedules
+cp examples/auto_schedule.json schedules/auto_schedule.json
+./zep auto_scheduler --dry-run
+./zep auto_scheduler --no-install
+./zep auto_scheduler --once --no-install
+```
+
+The default configuration is `./schedules/auto_schedule.json`; use `--schedule
+PATH` for another file. The command supports the same profile/group/tag filters,
+poll interval, worker concurrency, database, browser, artifact, and trace options
+as `session_scheduler`.
+
+The **entire day** is committed to the `auto_schedule_days` table in
+`data/runs.sqlite` (or `--state-db`) before any session starts. The saved plan
+includes the chosen minutes, start/stop timestamps, timezone, concurrency limit,
+workflow definitions, and profile assignments. Progress and workflow checkpoints
+are saved alongside it. Restart with the same config path and database to read
+that day's plan without sampling again or replaying completed sessions. Restart
+after config edits to reload them; an already saved day stays fixed, and the new
+settings apply when planning the next day. Keep the config path stable, because
+it identifies the saved schedule.
+Use `--overrun` when you explicitly want to replace that saved schedule with a
+fresh plan from the edited JSON today.
+When the auto scheduler starts running a saved day, it automatically sends a
+human-readable Telegram schedule using the existing bot/chat credentials. The
+message shows the date, timezone, each selected profile's workflow and parts,
+start/stop times, durations, current status, and total planned activity. Continuous
+mode sends the next day's summary when it plans that day at local midnight.
+Summary delivery is recorded per daily plan and profile selection, so ordinary
+restarts do not resend it. Long schedules are split across messages; failed
+deliveries retry after five minutes while scheduling continues, and successfully
+sent pieces are not repeated. `--overrun` creates a fresh summary for the replacement
+plan. Dry runs never send summaries.
+Lowering `--max-concurrent` after a restart also lowers today's worker limit
+without moving saved sessions; raising it takes effect on the next daily plan.
+
+Continuous mode creates the next day's plan at local midnight. A first start
+partway through the day still plans the full calendar day. Sessions whose stop
+time has already passed are marked `missed` without launching a browser.
+An interrupted session resumes its saved workflow checkpoint with the original
+cutoff; started sessions needing overdue cleanup use the existing recovery path.
+Overdue auto workers allow cleanup but cannot restart ordinary session activity.
+Downtime, rate limits, busy profiles, and failures can reduce actual active time;
+the scheduler never extends activity outside the saved window to compensate.
+
+`--dry-run` reads a saved plan when available. Otherwise it shows an unsaved
+sample (`"persisted": false`) without creating files; that preview does not reserve
+the displayed times. `--once` saves the whole day, drains only currently due
+sessions, and exits without waiting for later sessions. Profile filters limit
+execution; the full configuration is still planned and saved together so later
+restarts with different filters keep the same daily choices.
+
+To install the auto scheduler as a boot service:
+
+```bash
+.venv/bin/python scripts/install_scheduler_service.py --scheduler auto_scheduler --schedule schedules/auto_schedule.json --user-service --install
+systemctl --user status zepuppeteer-auto-scheduler.service
+```
+
+The installer defaults to `--scheduler session_scheduler`, naming its service
+`zepuppeteer-session-scheduler.service`. `--scheduler auto_scheduler` uses
+`zepuppeteer-auto-scheduler.service`. Templates for both are in `examples/`.
+
+## Session scheduler configuration
+
+Use `session_scheduler` with a **JSON file** containing named `schemes` and `profiles`
 that select those schemes. Keep local files in `schedules/`, which is ignored by
 Git. A versioned template is available at `examples/schedule.json`.
 
@@ -745,8 +1336,10 @@ task entries, using the existing `.env` or environment bot credentials:
 
 These exact key names are case-sensitive, including the capital `T` in
 `Task_finish`. Values must be JSON booleans. The object and individual keys may
-be omitted to use their defaults. Set all three to `false` to disable scheduler
-Telegram messages, including `NeedsAttention` alerts. A workflow scheduled as one
+be omitted to use their defaults. Set all three to `false` to disable the task
+event messages described here. Paused-profile startup warnings are always sent
+when Telegram is configured. Auto-scheduler daily schedule summaries are also
+independent of these task-event flags. A workflow scheduled as one
 entry produces one set of messages for that entry. With both `task_errors` and
 `Task_finish` enabled, a failed attempt sends an error message and a finish
 message. Suspended tasks do not send more messages on later scans. Cancellation
@@ -754,119 +1347,6 @@ does not send finish/error messages. Dry runs never send Telegram messages, and
 delivery failures do not change task results or suspension behavior. Restart the
 scheduler after editing these settings; notification-only changes preserve due
 times. Normal `run` commands retain their existing attention alerts.
-
-### Receiving commands from Telegram
-
-Configure `telegram_bot_token` and a **numeric** `telegram_chat_id` in `.env`
-or their environment variables. Long-running `run`, `schedule` (including
-`--once`), `createProfile`, `openProfile`, `vpnCheck`, and legacy commands listen
-while they execute. Dry runs, profile listings, and history queries do not start
-listeners. Commands are independent of the `telegram_updates` notification flags.
-
-To keep the bot available while no browser workflow or scheduler is running:
-
-```bash
-python -m zepuppeteer bot
-```
-
-This command requires no browser installation, display, Playwright session, or
-schedule file. It can report saved state and launch workflows on the configured desktop on demand.
-The workflow's browser and the project's dependencies must be installed before requesting a
-workflow. Use `/help` (or `/start`) in your configured Telegram chat:
-
-| Telegram command | One-line explanation |
-| --- | --- |
-| `/ping` | Check that the command listener is online. |
-| `/status [PROFILE]` | Show active app processes and current or last-recorded scheduler state. |
-| `/schedules [PROFILE]` | Show active schedule definitions or the most recently registered definitions. |
-| `/history [PROFILE]` | Show the last ten completed scheduler and workflow attempts. |
-| `/upcoming [PROFILE]` | Show each task's next saved time, labelled as historical when the scheduler is offline. |
-| `/run WORKFLOW PROFILE` | Queue a configured workflow for one enabled profile, using its installed browser on the configured desktop. |
-| `/stop REQUEST_ID` | Cancel a pending request or gracefully stop a running Telegram workflow. |
-| `/stop` | Stop the current Telegram workflow, or cancel the next pending request if none is running. |
-| `/requests` | Show the last ten Telegram workflow requests and their IDs and statuses. |
-| `/help`, `/start` | Show available bot commands. |
-
-Profile filters on queries support names containing spaces. Quote names in
-execution commands, for example `/run demo "account one"`. Workflow arguments
-must be names from `config/workflows/`; arbitrary file paths and shell commands
-are not accepted. `/stop` controls only workflows started through this bot,
-not unrelated manual jobs or the scheduler itself. Starting a workflow does not
-change schedule due times or clear suspensions. Requests run sequentially;
-Browser profile locks prevent reuse of browser data that is busy.
-A completion reply reports the result; `/requests` remains available if delivery
-fails. Child-process logs are saved in `data/telegram-requests/REQUEST_ID.log`
-(next to the app database), and normal history/artifacts are retained.
-
-Only the configured chat receives replies or can submit workflow requests;
-messages from bots are ignored. For a group chat, this authorizes its human
-members, so use a private chat if commands should be yours alone. Replies omit
-profile settings, task parameters, stored credentials, and task outputs.
-
-Processes started from the same installation share the app database automatically.
-Use the same profiles and config directories for each process. These default to
-`./profiles` and `./config` and can be set with `--profiles-dir` and `--config-dir`.
-One local process polls
-per token; other live processes wait and take over when the owner exits. If a
-request is executing when its listener stops, that request is stopped and marked
-interrupted, rather than automatically replayed. The standalone `bot` process
-is the recommended persistent listener. Heartbeats expire after 15 seconds;
-a dead process is then no longer shown as active. Reading saved state never
-recovers, executes, or reschedules tasks.
-
-If every listener is stopped, immediate Telegram replies are impossible.
-[Telegram retains unreceived updates for at most 24 hours](https://core.telegram.org/bots/api#getting-updates).
-On restart, pending query messages receive current results with a delayed-command
-notice. Start/stop messages more than five minutes old are rejected with a
-request to resend them; queued workflows also expire after five minutes.
-Persisted offsets and command receipts prevent handled commands from creating
-duplicate workflow requests or a retried `/stop` from stopping a different job.
-Browser actions interrupted by a crash are marked interrupted and never replayed
-automatically. A reply can be delivered again if the process stops between
-sending it and saving its Telegram offset.
-
-The listener uses Telegram's [getUpdates API](https://core.telegram.org/bots/api#getupdates).
-A webhook or a separate external poller for the same token prevents this from
-working. Webhooks are not removed automatically. Temporary transport failures
-retry without stopping browser tasks; error logs omit the bot token.
-
-For automatic restart on Linux, edit the paths and `DISPLAY` in
-`examples/zepuppeteer-bot.service` for your desktop/VNC session. Add its
-`XAUTHORITY` and session environment if required, then install it as a **user** service:
-
-```bash
-mkdir -p ~/.config/systemd/user
-cp examples/zepuppeteer-bot.service ~/.config/systemd/user/zepuppeteer-bot.service
-systemctl --user daemon-reload
-systemctl --user enable --now zepuppeteer-bot.service
-systemctl --user status zepuppeteer-bot.service
-```
-
-The template runs `.venv/bin/python` from the repository directory so `.env`,
-configuration, and SQLite state resolve consistently. It restarts after exits
-and crashes while the user service manager is running. For a server that must
-keep listening after logout, enable lingering for the intended account:
-
-```bash
-sudo loginctl enable-linger "$USER"
-```
-
-The host must remain powered on and have network access. To inspect logs or stop
-and disable the listener:
-
-```bash
-journalctl --user -u zepuppeteer-bot.service -f
-systemctl --user disable --now zepuppeteer-bot.service
-```
-
-Scheduler attempt history is saved in `data/runs.sqlite` alongside workflow
-history, including failures before a browser or workflow could start. This new
-history starts when this feature is installed; older workflow history remains
-available through the CLI `history` command. An active scheduler reports its selected configuration; a standalone listener
-reports saved entries in its shared state database. `/upcoming` shows the next occurrence per
-task, rather than predicting later interval times that depend on future task
-completion and sampled tolerance. A running task's next due time is provisional
-until it finishes; suspended tasks have no eligible run until scheduler restart.
 
 ### Task timing and overrides
 
@@ -947,8 +1427,8 @@ and invalid enabled task modules fail validation before any browser launches.
 Preview the resolved configuration and next due times first:
 
 ```bash
-python -m zepuppeteer schedule --dry-run
-python -m zepuppeteer schedule --no-install
+python -m zepuppeteer session_scheduler --dry-run
+python -m zepuppeteer session_scheduler --no-install
 ```
 
 The default file is `./schedules/schedule.json`. Pass `--schedule PATH` to select
@@ -961,7 +1441,7 @@ it after editing the JSON or workflow files. Ctrl+C stops it and waits for all a
 browsers, VPNs, and profile desktops to close. To drain work due at startup, then exit:
 
 ```bash
-python -m zepuppeteer schedule --schedule ./schedules/schedule.json --once --no-install
+python -m zepuppeteer session_scheduler --schedule ./schedules/schedule.json --once --no-install
 python -m zepuppeteer history
 ```
 
@@ -1014,7 +1494,9 @@ worker stops that profile's desktop, including on errors or cancellation.
 `openProfile` and the manual login session in `createProfile` use the same lifecycle
 and open a VNC viewer window on the main desktop. Close the browser to finish the
 session; closing just the viewer disconnects the view. Clipboard sharing with
-the main desktop is disabled.
+the main desktop is enabled in both directions for each new viewer session,
+including when reopening an existing profile. Copy text, focus the profile's
+browser input, and press Ctrl+V to paste.
 Saved cookies, browser data, and the desktop assignment persist between jobs.
 No idle profile desktop stays running between scheduled occurrences.
 
@@ -1023,10 +1505,11 @@ viewer can open from the main desktop. For example, replace SOCKET below with
 the printed path:
 
 ```bash
-vncviewer -AcceptClipboard=0 -SendClipboard=0 SOCKET
+vncviewer -AcceptClipboard=1 -SendClipboard=1 SOCKET
 ```
 
-Each desktop has independent mouse, keyboard focus, and clipboard state.
+Each desktop has independent mouse and keyboard focus. Connected manual viewers
+synchronize their profile's clipboard with the main desktop.
 VNC listens on a private Unix socket with
 mode `0600`, and X11 uses a private authentication cookie; no TCP listener is
 opened. Logs are saved in `profiles/<id>/desktop.log`. The next launch can clean
@@ -1040,7 +1523,7 @@ arguments for your preferred manager. Every browser remains visible in its VNC
 session; human workflows continue using local screenshots/OCR and OS input.
 
 ```bash
-python -m zepuppeteer schedule --max-concurrent 2 --no-install
+python -m zepuppeteer session_scheduler --max-concurrent 2 --no-install
 ```
 
 ### Profile isolation, VPN verification, and execution limits
@@ -1063,7 +1546,9 @@ Scheduled browser jobs require a VPN by default. Configure `[profile] use_vpn = 
 and the credentials under `[profile.vpn]`. Before browser launch, the VPN verifies
 the namespace's interfaces, IPv4/IPv6 routes, resolver configuration, numeric-IP
 connectivity, and hostname resolution. It temporarily disables its own tunnel
-interface and verifies that direct egress fails, then restores the interface.
+interface and verifies that direct egress fails, then restores the interface,
+its configured addresses, and its allowed routes before checking connectivity
+again. Restoration also runs if the self-test fails or is cancelled.
 The visible browser subsequently opens numeric-IP and hostname verification pages;
 local screenshot OCR must match their exit addresses to probes through that VPN
 before workflow navigation starts. Firefox DNS-over-HTTPS is disabled for these
@@ -1188,7 +1673,7 @@ storage. `--dry-run` reads state without creating directories, changing due time
 writing history, installing browsers, or opening windows. Its preview includes
 `stop_at`, `expired`, and `resuming`.
 
-### Automatic scheduler startup after reboot
+### Session scheduler startup after reboot
 
 The installer initializes the app database as the service user, then creates a
 systemd user service using this repository's virtual environment. It enables user lingering with
@@ -1200,8 +1685,8 @@ needed. Linux must provide `systemctl` and `loginctl`. Preview it first:
 ```bash
 .venv/bin/python scripts/install_scheduler_service.py --schedule schedules/pearl_worker.json --user-service
 .venv/bin/python scripts/install_scheduler_service.py --schedule schedules/pearl_worker.json --user-service --install
-systemctl --user status zepuppeteer-scheduler.service
-journalctl --user -u zepuppeteer-scheduler.service -f
+systemctl --user status zepuppeteer-session-scheduler.service
+journalctl --user -u zepuppeteer-session-scheduler.service -f
 ```
 
 Run the install command from the repository root in your desktop or VNC terminal.
@@ -1209,18 +1694,18 @@ The generated service captures `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`,
 `XDG_RUNTIME_DIR`, and `DBUS_SESSION_BUS_ADDRESS` when set. Rerun the installer
 from that session if these values change. VNC or the desktop must be available
 when browser work starts; lingering alone does not start a desktop. It writes
-`~/.config/systemd/user/zepuppeteer-scheduler.service`, enables it at boot, and starts
-or restarts it. The generated example is `examples/zepuppeteer-scheduler.service`;
+`~/.config/systemd/user/zepuppeteer-session-scheduler.service`, enables it at boot, and starts
+or restarts it. The generated example is `examples/zepuppeteer-session-scheduler.service`;
 rerun the installer after moving the repository or changing the service's schedule
 path. Edits to the JSON schedule take effect when the service restarts:
 
 ```bash
-systemctl --user restart zepuppeteer-scheduler.service
-systemctl --user disable --now zepuppeteer-scheduler.service
+systemctl --user restart zepuppeteer-session-scheduler.service
+systemctl --user disable --now zepuppeteer-session-scheduler.service
 ```
 
 A system-wide installation is also available with `sudo` and `--install` without
-`--user-service`; it writes `/etc/systemd/system/zepuppeteer-scheduler.service`.
+`--user-service`; it writes `/etc/systemd/system/zepuppeteer-session-scheduler.service`.
 User lingering may require administrator authorization on some distributions.
 
 Inside Lightning Studios, the same installer also registers a managed block in
@@ -1232,7 +1717,7 @@ preserved, and the original file is backed up as `on_start.sh.before-zepuppeteer
 Reinstalling updates the block instead of adding duplicates. The hook checks the
 service with `--start-only`, avoiding a restart if boot already started it. It checks the
 service's persistent enablement link, so `systemctl --user disable --now
-zepuppeteer-scheduler.service` also disables this boot restoration.
+zepuppeteer-session-scheduler.service` also disables this boot restoration.
 
 The scheduler reconnects the browser to an existing Colab runtime during recovery
 without issuing Run all again. Remote notebook execution and Google login still
@@ -1243,14 +1728,9 @@ need to be available; the app cannot reconstruct a runtime that Colab has delete
 The driver implementation in `zepuppeteer/tasks/colab_driver/` uses Camoufox
 through Playwright, with the existing selectors and browser JavaScript. Its workflow names are
 `colab_driver`, `colab_driver_session`, `colab_driver_runtime_keep_alive`, and
-`colab_driver_stop_runtime`. Replace old `colab.*` task references with
-`colab_driver.*` and old `colab*` workflow names with their `colab_driver*`
-counterparts. Profile configuration remains under `profile.platforms.colab`.
-The checked-in schedule examples use the new names. Local schedules must also
-use the new names before a scheduler restart.
-Namespace-only changes preserve saved due times. Resuming an older driver
-checkpoint translates its task names while retaining completed steps and outputs;
-human workflows have separate identities and do not reuse driver checkpoints.
+`colab_driver_stop_runtime`. Profile configuration lives under
+`profile.platforms.colab`. Human workflows have separate identities and do not
+reuse driver checkpoints.
 
 `zepuppeteer/tasks/colab_human/` is a separate implementation. It launches normal
 Camoufox directly, focuses and maximizes the owned native window, and reads local screenshots with OCR and image matching.
@@ -1394,12 +1874,12 @@ and runtime deletion. Browser traces are unavailable for human workflows;
 numbered screenshots, local OCR word/coordinate JSON, and `actions.jsonl` provide the execution record instead.
 
 ```bash
-python -m zepuppeteer run --workflow colab_human --profile acc-5 --dry-run
-python -m zepuppeteer run --workflow colab_human --profile acc-5 --no-install
-python -m zepuppeteer run --workflow colab_human_runtime_keep_alive --profile acc-5
-python -m zepuppeteer run --workflow colab_human_stop_runtime --profile acc-5
-python -m zepuppeteer run --workflow colab_human_session --profile acc-5 --stop-time 11:40
-python -m zepuppeteer schedule --schedule examples/colab_human_session_schedule.json --dry-run
+./zep run --workflow colab_human --profile acc5 --dry-run
+./zep run --workflow colab_human --profile acc5 --no-install
+./zep run --workflow colab_human_runtime_keep_alive --profile acc5
+./zep run --workflow colab_human_stop_runtime --profile acc5
+./zep run --workflow colab_human_session --profile acc5 --stop-time 11:40
+./zep session_scheduler --schedule examples/colab_human_session_schedule.json --dry-run
 ```
 
 ## Google Colab driver task
@@ -1472,10 +1952,7 @@ the browser is never retried through a direct connection. Configure the VPN as
 described below.
 
 `notebook_name` must match the title exactly, excluding the trailing ` - Colab`.
-Use `notebook_url`, not the older `worker_url` key. The current implementation
-does not use `params.notebook_url`, `settings.colab.notebook_url`, or a public
-notebook fallback to select the URL; older template/workflow comments describing
-those options do not apply to this version of the task. HTTPS Colab URLs are
+Set `notebook_url` in `[profile.platforms.colab]`. HTTPS Colab URLs are
 accepted, including Drive/GitHub notebook paths, account-selection queries such
 as `?authuser=1`, and cell fragments. Other hosts and URL credentials are rejected.
 
@@ -1610,19 +2087,18 @@ For a weekly window, supply both days as well:
 
 Both clocks use the scheme's timezone, which defaults to the top-level timezone.
 Start and stop fields are required for every daily or weekly workflow reference;
-legacy `at`/`days` remain supported for independently scheduled direct tasks.
+`at`/`days` apply to independently scheduled direct tasks.
 `keep_alive_every_minutes` defaults to `[15, 15]`. Each interval is sampled again
 from the range, and the first action is immediate. `task_number` defaults to
 `"random"` and accepts integer actions 1–5; action 5 requires a `# Status update`
-marker in the first code cell. The old duration and tolerance workflow parameters
-are no longer accepted.
+marker in the first code cell.
 
 A complete example is `examples/colab_driver_session_schedule.json`. Your local schedule
 can be previewed without opening a browser:
 
 ```bash
-python -m zepuppeteer schedule --schedule schedules/pearl_worker.json --dry-run
-python -m zepuppeteer schedule --schedule schedules/pearl_worker.json
+python -m zepuppeteer session_scheduler --schedule schedules/pearl_worker.json --dry-run
+python -m zepuppeteer session_scheduler --schedule schedules/pearl_worker.json
 ```
 
 Manual runs can set an explicit cutoff with `--stop-time` (HH:MM in UTC, or an
@@ -1933,7 +2409,7 @@ strings. Dates, bytes, NaN, and arbitrary Python objects are rejected.
 The `@task_result` decorator converts raised exceptions into failure dictionaries
 while allowing cancellation to propagate. A raised `NeedsAttention("MFA is required")`
 returns `success: false` and `error: "MFA is required"`, preserving that exact text.
-All available Colab, Kaggle, VPN, profile setup/opening, and legacy example task
+All available Colab, Kaggle, VPN, profile setup/opening, and single-file example task
 entry points use this decorator. A Colab keepAlive completion returns normally
 with a result instead of exiting the application. Standalone CLI commands retain
 a nonzero exit code when their task returns a failure dictionary.
@@ -2027,51 +2503,14 @@ not happen.
 
 To investigate a failure, inspect its history and evidence, fix the cause, and use
 `--profile` to select the affected account for a new run. A new run starts the
-workflow from its first step. The `schedule` command automatically resumes
+workflow from its first step. The `session_scheduler` command automatically resumes
 interrupted workflows from their saved step checkpoints. Manual `run` commands
-do not resume previous runs; failed-step replay and parallel workers are not
-implemented.
+do not resume previous runs and execute profiles sequentially. Scheduler
+concurrency is controlled by `--max-concurrent`.
 
 Browser data, history outputs, downloads, screenshots, and traces can contain
 account information. They are ignored by Git, retained locally without automatic
 cleanup, and should be handled like the underlying account data.
-
-## Existing launcher and single-file tasks
-
-The original commands and `run(context, profile)` task contract remain available:
-
-```bash
-# Open profiles in sequence; close each window to advance.
-python -m zepuppeteer --profiles-dir ./profiles
-
-# Preview discovery without opening or installing a browser.
-python -m zepuppeteer --profiles-dir ./profiles --dry-run
-
-# Run the original local interaction example on every enabled profile.
-python -m zepuppeteer --profiles-dir ./profiles --task ./examples/demo_task.py
-```
-
-Legacy tasks define `async def run(context, profile)` in a Python file. `context`
-is a Playwright persistent `BrowserContext`. They return the same `success`/`error`
-dictionary; use `@task_result` to convert exceptions into failure dictionaries.
-The runner owns browser lifecycle,
-closes it after the task, and stops at the first failure. Legacy execution does
-not use workflow history, retries, or failure artifacts. Existing imports of `Profile` and
-`discover_profiles` from `zepuppeteer.brave`, and `run_profiles` from
-`zepuppeteer.cli`, remain supported.
-
-Legacy tasks now receive a Camoufox-backed Playwright `BrowserContext`. The
-launcher uses Camoufox's generated Firefox options and does not install the old
-Chromium `navigator.webdriver` JavaScript override. For direct Python use, discover
-profiles with `discover_profiles(path, browser="camoufox")` and pass an installed
-Camoufox executable to `run_profiles`. Existing task APIs remain the same.
-
-Camoufox isolates ordinary JavaScript evaluation from page-defined globals. The
-launcher enables its main-world API; use `page.evaluate("mw:...")` when reading
-page-owned models. The Colab adapter reads Monaco and CodeMirror through that
-API using JSON cell identities because main-world calls cannot accept element
-handles. DOM locators and execution-state observers keep using Playwright's
-isolated context. See [Camoufox's main-world documentation](https://camoufox.com/python/main-world-eval/).
 
 ## Profile transfer and password utilities
 
@@ -2114,7 +2553,7 @@ original system keyring; transfer does not decrypt or migrate keyring secrets.
 python -m unittest discover -s tests -v
 ```
 
-Tests exercise legacy compatibility, all profile layouts, imported internal
+Tests exercise command compatibility, all profile layouts, imported internal
 profile selection, metadata and group filtering, workflow schema validation,
 output handoff, timeouts, retry declarations and attempts, skipped dependencies,
 failure policies, cancellation including browser cleanup, JSON output validation,
@@ -2145,10 +2584,22 @@ Useful references: [Playwright Python](https://playwright.dev/python/docs/librar
 Run these commands from the repository root; replace placeholders such as
 `PROFILE`, `WORKFLOW`, and `RUN_ID` with your own values. After installation,
 `zepuppeteer` can replace `python -m zepuppeteer`; with uv, prefix Python commands
-with `uv run`.
+with `uv run`. Use `./zep` in place of `python -m zepuppeteer` to always select
+this checkout's `.venv` without activating it.
 
 | Command | One-line explanation |
 | --- | --- |
+| `./zep COMMAND [ARGS...]` | Run any Zepuppeteer command using this checkout's `.venv` and repository root. |
+| `./zep install` | Initialize only the local app database without Cloudflare or Telegram setup. |
+| `./zep install --cloudflare-bot` | Also reuse a healthy Cloudflare Telegram bot or deploy and activate it when missing. |
+| `./zep run --workflow colab_human --profile PROFILE` | Start the human Colab workflow using the project environment automatically. |
+| `./zep run --workflow colab_human --profile PROFILE --dry-run` | Preview human Colab startup without opening a browser or writing execution history. |
+| `./zep openProfile PROFILE` | Open the saved Camoufox profile for manual login using the project environment. |
+| `./zep vpnCheck PROFILE --timeout 30` | Check the configured VPN with a 30-second probe timeout using the project environment. |
+| `./zep history` | Show recent execution history using the project environment. |
+| `./zep resume-profile PROFILE` | Clear a profile's pause using the project environment automatically. |
+| `./zep --help` | Show the CLI options using the project environment automatically. |
+| `./zep COMMAND --help` | Show a specific command's arguments using the project environment. |
 | `sudo apt-get update` | Refresh Ubuntu/Debian's native package index before installation. |
 | `sudo apt-get install --only-upgrade brave-browser` | Upgrade an already-installed stable Brave package on Ubuntu/Debian. |
 | `sudo apt-get install -y curl ca-certificates wireguard-tools iproute2 util-linux procps` | Install HTTPS and WireGuard connectivity-check dependencies on Ubuntu/Debian. |
@@ -2157,7 +2608,8 @@ with `uv run`.
 | `source .venv/bin/activate` | Activate the virtual environment in the current shell. |
 | `python -m pip install -r requirements.txt` | Install the project's Python dependencies, including Camoufox and Playwright. |
 | `python -m pip install -e .` | Install the project and its dependencies in editable mode. |
-| `python -m zepuppeteer install` (or `uv run zepuppeteer install`) | Create or update the app database in place and print its location. |
+| `python -m zepuppeteer install` (or `uv run zepuppeteer install`) | Initialize only the app database, including packaged installations. |
+| `python -m zepuppeteer install --cloudflare-bot` | Opt into Cloudflare Telegram bot setup from a source checkout. |
 | `uv sync --locked --extra human` | Install locked dependencies including native desktop controls for human workflows. |
 | `python -m pip install -e '.[human]'` | Install the project with screenshot and OS input support. |
 | `uv sync --locked` | Set up the project environment using the pinned dependencies in `uv.lock`. |
@@ -2175,28 +2627,58 @@ with `uv run`.
 | `.venv/bin/python -m zepuppeteer removeProfile PROFILE --browser camoufox` | Remove the closed account's Camoufox browser data, sessions, and saved fingerprint. |
 | `.venv/bin/python -m zepuppeteer removeProfile PROFILE --browser camoufox --dry-run` | Preview the Camoufox directory to remove without changing files. |
 | `python -m zepuppeteer remove-profile PROFILE` | Remove Camoufox data using the alternate command name; Camoufox is the default browser for removal. |
-| `python -m zepuppeteer bot` | Keep Telegram queries and workflow control available without running a browser or scheduler. |
-| `python -m zepuppeteer bot --profiles-dir PATH --config-dir PATH` | Run the listener with the app database and specified profile and configuration directories. |
+| `python -m zepuppeteer bot` | Run the local polling alternative; refused when this installation records an active Cloudflare bot. |
+| `python -m zepuppeteer bot --profiles-dir PATH --config-dir PATH` | Select local polling paths for installations that use no webhook. |
+| `npx wrangler@4.170.0 login --device --browser=false` | Authorize Cloudflare deployments using approval in a browser on any device. |
+| `npx wrangler@4.170.0 whoami` | Verify the Cloudflare account available to Wrangler. |
+| `npm --prefix cloudflare/telegram-bot ci` | Install the pinned Cloudflare Worker deployment dependencies. |
+| `npm --prefix cloudflare/telegram-bot test` | Test webhook authorization, Telegram replies, routing, and disconnected scheduler behavior. |
+| `npm --prefix cloudflare/telegram-bot run check` | Compile the Worker without deploying it. |
+| `npm --prefix cloudflare/telegram-bot run dev` | Run the Worker locally; copy the prepared bindings to ignored `.dev.vars` for local replies. |
+| `npm --prefix cloudflare/telegram-bot run deploy -- --secrets-file .secrets.json` | Deploy the Worker and its prepared secret bindings to Cloudflare. |
+| `npm --prefix cloudflare/telegram-bot run deploy` | Deploy later Worker code updates while retaining remote secrets. |
+| `python3 scripts/cloudflare_telegram.py install` | Reuse a healthy existing Cloudflare bot, or deploy and activate it when missing. |
+| `python3 scripts/cloudflare_telegram.py install --timeout 600` | Set the readiness wait for a newly deployed Worker in seconds. |
+| `python3 scripts/cloudflare_telegram.py chat-id` | Print numeric chat IDs from pending Telegram messages before webhook activation, without consuming updates. |
+| `python3 scripts/cloudflare_telegram.py deploy-fleet` | Create/reuse D1 storage, apply migrations, deploy the fleet REST API, and activate the bot. |
+| `python3 scripts/cloudflare_telegram.py register-machine --url URL --machine ID --scheduler ID --service UNIT.service --schedule PATH` | Register a unique machine key and an allowlisted local scheduler in private agent config. |
+| `python3 scripts/cloudflare_telegram.py register-machine --url URL --machine ID --scheduler ID --service UNIT.service --schedule PATH --config PATH --state-db PATH --system-service --poll-seconds 5 --rotate-key` | Set target-machine paths, service scope, polling interval, and replace the machine key. |
+| `python3 scripts/cloudflare_telegram.py machines --url URL` | List registered machines, heartbeat state, and reported scheduler summaries. |
+| `python3 scripts/cloudflare_telegram.py configure-trainers --bot-username @USERNAME` | Save an allowed trainer sender username for the next Worker deployment; repeat for multiple senders. |
+| `python3 scripts/cloudflare_telegram.py configure-trainers --bot-id ID` | Save an allowed numeric trainer bot ID; combine or repeat with sender usernames. |
+| `python3 scripts/cloudflare_telegram.py encode-account --profile PROFILE --scheme SCHEME` | Print Base64 of `PROFILE::SCHEME::` for trainer heartbeat/error account fields. |
+| `python3 scripts/cloudflare_telegram.py revoke-machine --url URL --machine ID` | Revoke one machine key and cancel its pending commands. |
+| `python3 scripts/cloudflare_telegram.py queue-status --url URL --machine ID --scheduler ID` | Queue a read-only service-status probe through the full command/result path. |
+| `./zep agent --config PATH` | Run an outbound HTTPS polling agent using its private registration config. |
+| `./zep agent --once` | Run one heartbeat, execute at most one command, acknowledge its result, and exit before service installation. |
+| `.venv/bin/python scripts/install_agent_service.py --config PATH` | Preview the independent agent user-service unit. |
+| `.venv/bin/python scripts/install_agent_service.py --install` | Install and enable the agent service, boot startup, and crash restart. |
+| `.venv/bin/python scripts/install_agent_service.py --repo-dir PATH --config PATH --name UNIT.service --install --start-only` | Restore or start a particular agent service without restarting an active instance. |
+| `systemctl --user status zepuppeteer-agent.service` | Inspect the independent scheduler-agent service. |
+| `systemctl --user restart zepuppeteer-agent.service` | Restart the agent after code, registration, or key changes. |
+| `systemctl --user disable --now zepuppeteer-agent.service` | Stop the agent and disable its boot and Studio startup. |
+| `journalctl --user -u zepuppeteer-agent.service -f` | Follow agent connection and service diagnostics without printing credentials. |
+| `python3 -m unittest discover -s tests -p test_scheduler_agent.py` | Test agent allowlists, durable receipts, private summaries, transport errors, and startup configuration. |
+| `python3 scripts/cloudflare_telegram.py info` | Show the Telegram bot username, webhook address, pending updates, and last delivery error. |
+| `python3 scripts/cloudflare_telegram.py prepare` | Prepare owner-only, ignored Worker bindings from the existing Telegram configuration. |
+| `python3 scripts/cloudflare_telegram.py verify --url HTTPS_WORKER_URL` | Check the deployed Worker's health, authorized reply, and access controls. |
+| `python3 scripts/cloudflare_telegram.py activate --url HTTPS_WORKER_URL` | Verify the Worker, switch Telegram to its webhook, register commands, and send a startup message. |
+| `python3 -m unittest discover -s tests -p test_cloudflare_telegram.py` | Test safe Cloudflare webhook activation, secret handling, and setup errors. |
 | `mkdir -p ~/.config/systemd/user` | Create the user service unit directory on Linux. |
-| `cp examples/zepuppeteer-bot.service ~/.config/systemd/user/zepuppeteer-bot.service` | Install the edited Telegram listener user service template. |
 | `systemctl --user daemon-reload` | Reload user service definitions after editing the unit. |
-| `systemctl --user enable --now zepuppeteer-bot.service` | Start the listener and enable it whenever the user service manager starts. |
-| `systemctl --user status zepuppeteer-bot.service` | Inspect the listener service's status. |
 | `sudo loginctl enable-linger "$USER"` | Keep this account's user service manager running after logout. |
-| `journalctl --user -u zepuppeteer-bot.service -f` | Follow the listener service's logs. |
-| `systemctl --user disable --now zepuppeteer-bot.service` | Stop the listener and disable automatic startup. |
 | `.venv/bin/python scripts/install_scheduler_service.py --schedule SCHEDULE.json` | Preview the boot service for a schedule without installing it. |
 | `sudo .venv/bin/python scripts/install_scheduler_service.py --schedule SCHEDULE.json --user "$USER" --install` | Initialize the app database and install, enable, and start the scheduler system service. |
 | `.venv/bin/python scripts/install_scheduler_service.py --schedule SCHEDULE.json --user-service --install` | Initialize the app database, install the user service, enable lingering, and start the scheduler. |
 | `.venv/bin/python scripts/install_scheduler_service.py --schedule SCHEDULE.json --user-service --install --start-only` | Restore boot configuration and start the scheduler without restarting an active instance. |
-| `systemctl --user status zepuppeteer-scheduler.service` | Inspect the scheduler user service status. |
-| `systemctl status zepuppeteer-scheduler.service` | Inspect a system-wide scheduler service installation. |
-| `journalctl --user -u zepuppeteer-scheduler.service -f` | Follow the scheduler user service logs. |
-| `systemctl --user restart zepuppeteer-scheduler.service` | Restart the scheduler user service and reload its schedule. |
-| `systemctl --user disable --now zepuppeteer-scheduler.service` | Stop the user scheduler service and disable its startup. |
-| `journalctl -u zepuppeteer-scheduler.service -f` | Follow the scheduler service logs. |
-| `sudo systemctl restart zepuppeteer-scheduler.service` | Restart the service and reload its schedule JSON. |
-| `sudo systemctl disable --now zepuppeteer-scheduler.service` | Stop the scheduler service and disable automatic boot startup. |
+| `systemctl --user status zepuppeteer-session-scheduler.service` | Inspect the scheduler user service status. |
+| `systemctl status zepuppeteer-session-scheduler.service` | Inspect a system-wide scheduler service installation. |
+| `journalctl --user -u zepuppeteer-session-scheduler.service -f` | Follow the scheduler user service logs. |
+| `systemctl --user restart zepuppeteer-session-scheduler.service` | Restart the scheduler user service and reload its schedule. |
+| `systemctl --user disable --now zepuppeteer-session-scheduler.service` | Stop the user scheduler service and disable its startup. |
+| `journalctl -u zepuppeteer-session-scheduler.service -f` | Follow the scheduler service logs. |
+| `sudo systemctl restart zepuppeteer-session-scheduler.service` | Restart the service and reload its schedule JSON. |
+| `sudo systemctl disable --now zepuppeteer-session-scheduler.service` | Stop the scheduler service and disable automatic boot startup. |
 | `python -m zepuppeteer --help` | Show the available application commands. |
 | `python -m zepuppeteer COMMAND --help` | Show the arguments accepted by a particular application command. |
 | `python -m zepuppeteer profiles` | List enabled profiles and their browser paths as JSON. |
@@ -2219,24 +2701,43 @@ with `uv run`.
 | `python -m zepuppeteer run --workflow colab_driver_runtime_keep_alive --profile PROFILE` | Perform one keep-alive action on the profile's existing Colab runtime. |
 | `python -m zepuppeteer run --workflow colab_driver_stop_runtime --profile PROFILE` | Interrupt execution, run the `#cleanup` cell to completion, then delete the Colab runtime. |
 | `python -m zepuppeteer run --workflow colab_driver_session --profile PROFILE --stop-time HH:MM --no-trace` | Start Colab, keep it active until the UTC cutoff, then shut down its runtime. |
-| `python -m zepuppeteer schedule --schedule examples/colab_driver_session_schedule.json --dry-run` | Preview the example Colab start/stop window without opening a browser. |
+| `python -m zepuppeteer session_scheduler --schedule examples/colab_driver_session_schedule.json --dry-run` | Preview the example Colab start/stop window without opening a browser. |
 | `python -m zepuppeteer run --workflow colab_human --profile PROFILE --dry-run` | Preview the screenshot-based Camoufox startup without using the desktop. |
 | `python -m zepuppeteer run --workflow colab_human --profile PROFILE --no-install` | Open normal Camoufox, verify the runtime, and click Run all using its image crop. |
 | `python -m zepuppeteer run --workflow colab_human_runtime_keep_alive --profile PROFILE` | Save or scroll and focus a cell using screenshots and native mouse/keyboard input. |
 | `python -m zepuppeteer run --workflow colab_human_stop_runtime --profile PROFILE` | Visually interrupt training, verify #cleanup completion, and disconnect the runtime. |
 | `python -m zepuppeteer run --workflow colab_human_session --profile PROFILE --stop-time HH:MM` | Run the native desktop Colab session until its UTC cutoff, then clean up and stop. |
-| `python -m zepuppeteer schedule --schedule examples/colab_human_session_schedule.json --dry-run` | Preview the example human Colab schedule without opening a desktop session. |
+| `python -m zepuppeteer session_scheduler --schedule examples/colab_human_session_schedule.json --dry-run` | Preview the example human Colab schedule without opening a desktop session. |
 | `python -m zepuppeteer run --workflow kaggle --profile PROFILE` | Verify the configured Kaggle notebook's account, title, and running session. |
 | `mkdir -p schedules` | Create the local schedule directory ignored by Git. |
 | `cp examples/schedule.json schedules/schedule.json` | Copy the schedule template for editing with your profile IDs and timing. |
-| `python -m zepuppeteer schedule --dry-run` | Validate the JSON schedule and preview resolved tasks and due times without side effects. |
+| `python -m zepuppeteer session_scheduler --dry-run` | Validate the JSON schedule and preview resolved tasks and due times without side effects. |
 | `sudo apt-get install -y tigervnc-standalone-server tigervnc-viewer openbox xauth x11-utils` | Install the VNC server, window manager, X11 authentication, and display readiness tools for profile desktops. |
-| `vncviewer -AcceptClipboard=0 -SendClipboard=0 SOCKET` | View an active profile desktop from its printed Unix socket without sharing clipboards. |
-| `python -m zepuppeteer schedule --max-concurrent 2 --no-install` | Run up to two profile jobs concurrently, starting and stopping each assigned desktop as needed. |
-| `python -m zepuppeteer schedule --no-install` | Continuously execute due tasks using their installed browsers on your desktop. |
-| `python -m zepuppeteer schedule --schedule PATH` | Run the scheduler with a particular JSON configuration file. |
-| `python -m zepuppeteer schedule --once --no-install` | Run currently due tasks once and exit, reporting failure if any task fails. |
-| `python -m zepuppeteer schedule --profile PROFILE --poll-seconds 60` | Schedule only the selected profile, checking for due work every minute. |
+| `vncviewer -AcceptClipboard=1 -SendClipboard=1 SOCKET` | View an active profile desktop from its printed Unix socket with clipboard sharing in both directions. |
+| `python -m zepuppeteer session_scheduler --max-concurrent 2 --no-install` | Run up to two profile jobs concurrently, starting and stopping each assigned desktop as needed. |
+| `python -m zepuppeteer session_scheduler --no-install` | Continuously execute due tasks using their installed browsers on your desktop. |
+| `python -m zepuppeteer session_scheduler --schedule PATH` | Run the scheduler with a particular JSON configuration file. |
+| `python -m zepuppeteer session_scheduler --once --no-install` | Run currently due tasks once and exit, reporting failure if any task fails. |
+| `python -m zepuppeteer session_scheduler --profile PROFILE --poll-seconds 60` | Schedule only the selected profile, checking for due work every minute. |
+| `python -m zepuppeteer schedule` | Run `session_scheduler` using its compatibility command alias. |
+| `./zep discontinue-schedule --schedule PATH --dry-run` | Preview removing a configuration's saved scheduling data without changing the database. |
+| `./zep discontinue-schedule --schedule PATH` | Remove saved plans and scheduling progress so the current JSON can produce a fresh schedule today. |
+| `./zep resume-schedule --schedule PATH --dry-run` | Preview clearing a persisted schedule-disable marker without changing state. |
+| `./zep resume-schedule --schedule PATH` | Clear a persisted schedule-disable marker while retaining its saved plan. |
+| `./zep auto_scheduler --schedule PATH --overrun --dry-run` | Preview a new daily plan from the current JSON, ignoring old saved plans without changing them. |
+| `./zep auto_scheduler --schedule PATH --overrun --no-install` | Atomically replace this configuration's saved scheduling state and run a fresh daily plan. |
+| `./zep session_scheduler --schedule PATH --overrun --no-install` | Clear this configuration's saved due times and progress before starting the current session schedule. |
+| `cp examples/auto_schedule.json schedules/auto_schedule.json` | Copy the auto scheduler template for editing profile budgets and allowed windows. |
+| `./zep auto_scheduler --dry-run` | Read today's saved plan or preview an unsaved complete daily plan without opening browsers. |
+| `./zep auto_scheduler --no-install` | Persist daily minute budgets and run planned sessions continuously, resuming the saved day after a restart. |
+| `./zep auto_scheduler --once --no-install` | Save the full day and run only sessions already due, then exit. |
+| `./zep auto_scheduler --schedule PATH --profile PROFILE --max-concurrent 2` | Plan the full configuration and execute the selected profile's saved sessions with at most two simultaneous workers. |
+| `.venv/bin/python scripts/install_scheduler_service.py --scheduler auto_scheduler --schedule schedules/auto_schedule.json` | Preview the auto scheduler boot service without installing it. |
+| `.venv/bin/python scripts/install_scheduler_service.py --scheduler auto_scheduler --schedule schedules/auto_schedule.json --user-service --install` | Install, enable, and start the auto scheduler user service at boot. |
+| `systemctl --user status zepuppeteer-auto-scheduler.service` | Inspect the auto scheduler service. |
+| `journalctl --user -u zepuppeteer-auto-scheduler.service -f` | Follow the auto scheduler logs. |
+| `systemctl --user restart zepuppeteer-auto-scheduler.service` | Restart the auto scheduler while retaining today's saved plan and checkpoints. |
+| `systemctl --user disable --now zepuppeteer-auto-scheduler.service` | Stop the auto scheduler service and disable boot startup. |
 | `python -m zepuppeteer vpnCheck PROFILE` | Check HTTPS connectivity through the profile's configured VPN without opening Brave. |
 | `python -m zepuppeteer vpnCheck PROFILE --timeout 20 --url https://1.1.1.1/cdn-cgi/trace` | Check VPN connectivity with an explicit timeout and HTTPS probe URL. |
 | `python -m zepuppeteer history` | Print recent workflow execution history as JSON. |
@@ -2244,10 +2745,10 @@ with `uv run`.
 | `python -m zepuppeteer history --limit 10` | Show at most ten recent workflow runs. |
 | `python -m zepuppeteer history --run-id RUN_ID` | Show profile and step results for a particular run. |
 | `python -m zepuppeteer history --state-db /path/to/runs.sqlite` | Read history from a specific SQLite database. |
-| `python -m zepuppeteer --profiles-dir ./profiles` | Open enabled profiles sequentially in legacy mode, advancing when each browser closes. |
+| `python -m zepuppeteer --profiles-dir ./profiles` | Open enabled profiles sequentially using the single-file launcher, advancing when each browser closes. |
 | `python -m zepuppeteer --profiles-dir ./profiles --dry-run` | Preview Camoufox profile discovery without opening or installing a browser. |
-| `python -m zepuppeteer --profiles-dir ./profiles --task ./examples/demo_task.py` | Run the legacy single-file demo task on each enabled profile on your desktop. |
-| `python -m zepuppeteer --profiles-dir ./profiles --help` | Show the options supported by the legacy launcher. |
+| `python -m zepuppeteer --profiles-dir ./profiles --task ./examples/demo_task.py` | Run the single-file demo task on each enabled profile on your desktop. |
+| `python -m zepuppeteer --profiles-dir ./profiles --help` | Show the options supported by the single-file launcher. |
 | `sudo apt-get install tesseract-ocr` | Install the local OCR engine from Ubuntu/Debian packages. |
 | `python scripts/install_ocr.py` | Install official OCR packages under data/ocr without root. |
 | `python scripts/install_ocr.py --destination PATH` | Extract the rootless OCR installation to a chosen directory. |
@@ -2264,24 +2765,26 @@ Common options can be combined with the commands that support them:
 
 | Option | One-line explanation |
 | --- | --- |
-| `--profiles-dir PATH` | Select the profile root for discovery, workflows, scheduling, profile creation, manual opening, VPN checks, legacy launching, or transfers. |
-| `--layout auto`, `--layout isolated`, `--layout native` | Choose browser-data discovery layout for `profiles`, `run`, `schedule`, or the legacy launcher. |
-| `--config-dir PATH` | Select the group and workflow configuration directory for `profiles`, `run`, or `schedule`. |
-| `--group NAME` | Select a named profile group for `profiles`, `run`, or `schedule`. |
-| `--profile PROFILE` | Filter `profiles`, `run`, or `schedule` by profile directory name; repeat to select multiple names. |
+| `--profiles-dir PATH` | Select the profile root for discovery, workflows, scheduling, profile creation, manual opening, VPN checks, single-file launching, or transfers. |
+| `--layout auto`, `--layout isolated`, `--layout native` | Choose browser-data discovery layout for `profiles`, `run`, `session_scheduler`, `auto_scheduler`, or the single-file launcher. |
+| `--config-dir PATH` | Select the group and workflow configuration directory for `profiles`, `run`, `session_scheduler`, or `auto_scheduler`. |
+| `--group NAME` | Select a named profile group for `profiles`, `run`, `session_scheduler`, or `auto_scheduler`. |
+| `--profile PROFILE` | Filter `profiles`, `run`, `session_scheduler`, or `auto_scheduler` by profile directory name; repeat to select multiple names. |
 | `--names` | Print only profile directory names for `profiles`, preserving the selected filters and order. |
-| `--tag TAG` | Require a profile tag for `profiles`, `run`, or `schedule`; repeat to require multiple tags. |
-| `--executable PATH` | Select Camoufox for both workflow modes/legacy tasks, or the chosen browser for manual profile setup. |
+| `--tag TAG` | Require a profile tag for `profiles`, `run`, `session_scheduler`, or `auto_scheduler`; repeat to require multiple tags. |
+| `--executable PATH` | Select Camoufox for workflows and single-file tasks, or the chosen browser for manual profile setup. |
 | `--browser camoufox`, `--browser brave` | Select profile storage (default: camoufox for `openProfile`, brave for `profiles` and `createProfile`). |
 | `--no-install` | Require an installed browser instead of fetching Camoufox or installing Brave. |
-| `--dry-run` | Preview workflows, scheduling, profile creation, manual opening, legacy launching, or transfers without performing their changes. |
+| `--dry-run` | Preview workflows, scheduling, profile creation, manual opening, single-file launching, or transfers without performing their changes. |
 | `--state-db PATH` | Optional compatibility override for commands that already use a custom SQLite file. |
-| `--artifacts-dir PATH` | Choose the task-output and failure-evidence root for `run` or `schedule`. |
-| `--no-trace` | Disable Playwright trace recording for `run` or `schedule`. |
-| `--schedule PATH` | Select the scheduler JSON file (default `./schedules/schedule.json`). |
+| `--artifacts-dir PATH` | Choose the task-output and failure-evidence root for `run`, `session_scheduler`, or `auto_scheduler`. |
+| `--no-trace` | Disable Playwright trace recording for `run`, `session_scheduler`, or `auto_scheduler`. |
+| `--schedule PATH` | Select scheduler JSON (default `./schedules/schedule.json` for session_scheduler, `./schedules/auto_schedule.json` for auto_scheduler). |
+| `--scheduler session_scheduler`, `--scheduler auto_scheduler` | Choose the scheduler command in the service installer (default session_scheduler). |
 | `--max-concurrent N` | Limit simultaneous scheduled profile jobs (default 2); use 1 for sequential execution. |
 | `--poll-seconds SECONDS` | Set the positive number of seconds between scheduler scans (default 30). |
 | `--once` | Drain tasks due at scheduler startup, including queued tasks, then exit. |
+| `--overrun` | Replace saved plans and scheduling progress for the same config path; combine with --dry-run to preview without changing data. |
 | `--brave-dir PATH` | Override native Brave's user-data root for import or export. |
 | `--copy` | Preserve the transfer source instead of moving it during import or export. |
 | `--replace` | Back up and replace an existing matching transfer destination during import or export. |
